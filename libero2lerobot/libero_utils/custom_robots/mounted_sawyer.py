@@ -1,10 +1,10 @@
 """Ported from Adapt3R (adapt3r/envs/libero/robots/mounted_sawyer.py)."""
 
-from pathlib import Path
-
 import numpy as np
 
 from robosuite.models.robots.manipulators.manipulator_model import ManipulatorModel
+
+from .sawyer_xml import sawyer_xml_path
 
 
 class MountedSawyer(ManipulatorModel):
@@ -16,9 +16,9 @@ class MountedSawyer(ManipulatorModel):
     """
 
     def __init__(self, idn=0):
-        # Vendored copy with inertia="shell" on the head meshes (mujoco>=3 rejects their
-        # near-zero volume); meshes are symlinked from the robosuite install.
-        super().__init__(str(Path(__file__).parent / "assets/sawyer/robot.xml"), idn=idn)
+        # Vendored XML, variant chosen per mujoco version (see sawyer_xml.py);
+        # meshes are symlinked from the robosuite install.
+        super().__init__(sawyer_xml_path(), idn=idn)
 
     @property
     def default_mount(self):

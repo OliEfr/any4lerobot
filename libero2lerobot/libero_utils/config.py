@@ -22,6 +22,15 @@ CAMERA_SETS = {
         CameraSpec("frontview", "frontview_image", "frontview_rgb", "observation.images.frontview_image"),
         CameraSpec("sideview", "sideview_image", "sideview_rgb", "observation.images.sideview_image"),
     ],
+    # All four cameras in ONE run -> one dataset a consumer can train on from any view.
+    # Only valid with scene-level perturbations (lighting/texture), which reach every camera;
+    # camera/noise touch agentview only, so they are refused for this set (see regenerator guard).
+    "all": [
+        CameraSpec("agentview", "agentview_image", "agentview_rgb", "observation.images.image"),
+        CameraSpec("robot0_eye_in_hand", "robot0_eye_in_hand_image", "eye_in_hand_rgb", "observation.images.wrist_image"),
+        CameraSpec("frontview", "frontview_image", "frontview_rgb", "observation.images.frontview_image"),
+        CameraSpec("sideview", "sideview_image", "sideview_rgb", "observation.images.sideview_image"),
+    ],
 }
 
 

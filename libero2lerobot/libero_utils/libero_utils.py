@@ -1,3 +1,4 @@
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -9,8 +10,16 @@ from libero_utils.config import CAMERA_SETS
 def load_local_episodes(input_h5: Path, cameras: str = "default"):
     cam_specs = CAMERA_SETS[cameras]
     with File(input_h5, "r") as f:
-        for demo in f["data"].values():
-            demo_len = len(demo["obs/ee_states"])
+        for name in f["data"]:
+            # A demo left half-written by an interrupted/killed regeneration shows up as a
+            # dangling object: h5py yields None from .values() or raises on access. Skip it
+            # (with a warning) so one corrupt episode doesn't abort the whole conversion.
+            try:
+                demo = f["data"][name]
+                demo_len = len(demo["obs/ee_states"])
+            except (KeyError, OSError, TypeError) as e:
+                warnings.warn(f"Skipping unreadable demo '{name}' in {input_h5.name}: {e}")
+                continue
             action = np.array(demo["actions"])
             # NOTE the below transforms the action to [0,1] as originally used by OpenVLA, however we do not require this.
             # (-1: open, 1: close) -> (0: close, 1: open)

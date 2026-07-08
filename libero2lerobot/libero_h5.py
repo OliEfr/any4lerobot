@@ -1,4 +1,5 @@
 import argparse
+import inspect
 import os
 import re
 import shutil
@@ -24,15 +25,33 @@ def setup_logger():
     return logger
 
 
+def force_one_video_file_per_episode(meta) -> None:
+    """Make LeRobot write each episode to its own video file (never accumulate).
+
+    lerobot's default packs episodes into ~200 MB video files by repeatedly calling
+    concatenate_video_files() to append each new episode onto the current file. That
+    concat path intermittently emits an mp4 whose moov atom is missing/misplaced, and the
+    NEXT episode's concat then dies reading it back ("moov atom not found" -> av.InvalidData).
+    It is codec-independent (both libsvtav1 and h264 hit it) and surfaces on multi-episode
+    datasets (e.g. the _failures repos, ~29 episodes). Setting the per-file size cap to ~0
+    forces the size check to always start a fresh file (a plain shutil.move), so the fragile
+    concat is never taken. Same override is applied to aggregation. Downside: more, smaller
+    mp4s — harmless for LeRobot (episode->file is recorded in metadata) and for training.
+    """
+    meta.info["video_files_size_in_mb"] = 1e-6
+
+
 class SaveLerobotDataset(PipelineStep):
     name = "Save Temp LerobotDataset"
     type = "libero2lerobot"
 
-    def __init__(self, tasks: list[tuple[Path, Path, str]], robot_type: str = "franka", cameras: str = "default"):
+    def __init__(self, tasks: list[tuple[Path, Path, str]], robot_type: str = "franka", cameras: str = "default",
+                 vcodec: str = "libsvtav1"):
         super().__init__()
         self.tasks = tasks
         self.robot_type = robot_type
         self.cameras = cameras
+        self.vcodec = vcodec
 
     def run(self, data=None, rank: int = 0, world_size: int = 1):
         logger = setup_logger()
@@ -42,13 +61,17 @@ class SaveLerobotDataset(PipelineStep):
         if output_path.exists():
             shutil.rmtree(output_path)
 
-        dataset = LeRobotDataset.create(
+        create_kwargs = dict(
             repo_id=f"{input_h5.parent.name}/{input_h5.name}",
             root=output_path,
             fps=20,
             robot_type=self.robot_type,
             features=get_libero_features(self.robot_type, self.cameras),
         )
+        if "vcodec" in inspect.signature(LeRobotDataset.create).parameters:
+            create_kwargs["vcodec"] = self.vcodec
+        dataset = LeRobotDataset.create(**create_kwargs)
+        force_one_video_file_per_episode(dataset.meta)
 
         logger.info(f"start processing for {input_h5}, saving to {output_path}")
 
@@ -58,7 +81,7 @@ class SaveLerobotDataset(PipelineStep):
                 for frame_data in episode_data:
                     frame_data["task"] = task_instruction
                     dataset.add_frame(frame_data)
-                dataset.save_episode()
+                dataset.save_episode(parallel_encoding=False)
                 logger.info(f"process done for {dataset.repo_id}, episode {episode_index}, len {len(episode_data)}")
 
         dataset.finalize()
@@ -76,6 +99,9 @@ def create_aggr_dataset(raw_dirs: list[Path], aggregated_dir: Path):
         aggr_repo_id=aggr_repo_id,
         roots=raw_dirs,
         aggr_root=aggregated_dir,
+        # keep one video file per episode here too — aggregate_videos() otherwise re-concats
+        # source videos into ~200 MB files via the same fragile concatenate_video_files().
+        video_files_size_in_mb=1e-6,
     )
 
 
@@ -99,6 +125,7 @@ def main(
     push_to_hub: bool = False,
     robot_type: str = "franka",
     cameras: str = "default",
+    vcodec: str = "libsvtav1",
 ):
     tasks = []
     pattern1 = re.compile(r"_SCENE\d+_(.*?)_demo\.hdf5")
@@ -155,7 +182,7 @@ def main(
     }
 
     executor(
-        pipeline=[SaveLerobotDataset(tasks, robot_type, cameras)], **executor_config, logging_dir=resume_dir
+        pipeline=[SaveLerobotDataset(tasks, robot_type, cameras, vcodec)], **executor_config, logging_dir=resume_dir
     ).run()
     create_aggr_dataset([task[1] for task in tasks], aggregate_output_path)
     delete_temp_data([task[1] for task in tasks])
@@ -207,6 +234,15 @@ if __name__ == "__main__":
         choices=list(CAMERA_SETS.keys()),
         help="Camera set the demos were regenerated with; must match the regeneration. "
         "default: agentview + wrist; additional: frontview + sideview.",
+    )
+    parser.add_argument(
+        "--vcodec",
+        type=str,
+        default="libsvtav1",
+        choices=["h264", "hevc", "libsvtav1", "auto"],
+        help="Video codec for the LeRobot mp4s. Default h264 (ffmpeg libx264) — libsvtav1 (AV1) intermittently "
+        "produces unfinalized mp4s ('moov atom not found') during lerobot's per-episode concat, "
+        "which crashes conversion on multi-episode datasets (e.g. the _failures repos).",
     )
     args = parser.parse_args()
 

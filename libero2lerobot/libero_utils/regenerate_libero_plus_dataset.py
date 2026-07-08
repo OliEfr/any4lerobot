@@ -1,0 +1,282 @@
+"""Regenerate LIBERO-Plus perturbation datasets as HDF5.
+
+This is the LIBERO-Plus counterpart to `regenerate_libero_dataset.py`. The standard
+script iterates a task suite; this one iterates perturbation work items for one render
+dimension, replays the matching base-task Panda demo in the chosen robot/camera env,
+success-filters the result, and writes one `<base>_demo.hdf5` per base task.
+
+Camera handling:
+  - `default` cams (agentview + wrist): supports lighting, texture, camera, and noise.
+    Camera/noise perturbations are applied by the fork from the synthesized task name
+    (`_view_..._initstate_0[_noise_<m>]`).
+  - `additional` cams (frontview + sideview): supports lighting and texture only. Those
+    perturbations are scene-level, so both extra views inherit them.
+
+Reuses the standard script's proven replay/init helpers (imported, not duplicated). Must run inside
+the `libero_plus` env (the fork replaces vanilla libero; robosuite==1.4.0; needs `custom_robots`).
+
+Usage:
+    python libero_utils/regenerate_libero_plus_dataset.py \
+        --perturbation_dim lighting --libero_task_suite libero_object \
+        --robot Panda --cameras additional \
+        --libero_raw_data_root <.../libero_datasets> --libero_target_dir <out> \
+        --cap-per-dim 20 --max_demos_per_task 2      # small pilot
+"""
+
+import argparse
+import json
+import os
+from collections import defaultdict
+from pathlib import Path
+
+import h5py
+import tqdm
+from libero.libero.envs import OffScreenRenderEnv
+from libero.libero.envs.env_wrapper import ControlEnv
+
+from config import CAMERA_SETS
+from libero_plus_tasks import ALL_SUITES, enumerate_work_items
+from regenerate_libero_dataset import (
+    ROBOT_JOINT_DIMS,
+    init_episode,
+    replay_demo,
+    write_demo_h5,
+)
+
+import custom_robots  # noqa: F401  (registers Mounted{robot} embodiments with robosuite)
+
+# Camera/noise only perturb agentview, so they are meaningful only for the default cam set.
+DEFAULT_ONLY_DIMS = ("camera", "noise")
+
+
+def synth_perturbed_bddl(base_bddl: str, dim: str, params) -> str:
+    """Build the fork's virtual task name so ControlEnv applies camera/noise natively to agentview.
+
+    The fork parses `<base>_view_<h>_<v>_<scale100>_<endrot>_<endvert>_initstate_<n>[_noise_<m>]`,
+    strips it back to `<base>.bddl`, and applies the perturbation. We keep robot-init at 0 (that
+    physics dim is out of scope) and only vary camera OR noise.
+    """
+    stem = base_bddl[:-5] if base_bddl.endswith(".bddl") else base_bddl
+    if dim == "camera":
+        h, v, scale100, endrot, endvert = params
+        return f"{stem}_view_{int(h)}_{int(v)}_{int(scale100)}_{int(endrot)}_{int(endvert)}_initstate_0.bddl"
+    if dim == "noise":
+        # neutral view (no camera move) + noise severity m
+        return f"{stem}_view_0_0_100_0_0_initstate_0_noise_{int(params)}.bddl"
+    raise ValueError(f"synth_perturbed_bddl called for non-runtime dim {dim!r}")
+
+
+def env_bddl_for(item) -> str:
+    """The bddl_file_name to pass to the env for this work item."""
+    if item.dim in ("lighting", "texture"):
+        return item.bddl_path  # a real perturbed scene file
+    return synth_perturbed_bddl(item.bddl_path, item.dim, item.params)  # virtual camera/noise name
+
+
+def build_env(bddl_file_name: str, robot: str, resolution: int, cameras: str):
+    camera_names = [c.render_cam for c in CAMERA_SETS[cameras]]
+    env = OffScreenRenderEnv(
+        bddl_file_name=bddl_file_name,
+        robots=[robot],
+        camera_heights=resolution,
+        camera_widths=resolution,
+        camera_names=camera_names,
+    )
+    env.seed(0)
+    return env
+
+
+def build_source_panda_env(base_bddl: str):
+    """State-only Panda env on the UNPERTURBED base scene (init + absolute-replay reference)."""
+    env = ControlEnv(
+        bddl_file_name=base_bddl,
+        use_camera_obs=False,
+        has_renderer=False,
+        has_offscreen_renderer=False,
+    )
+    env.seed(0)
+    return env
+
+
+def replay_item(item, robot, replay_mode, resolution, cameras, cam_specs, source_demo,
+                skip_unreachable_start=0.05, settle_tail_steps=40):
+    """Replay one work item via the shared replay core (init_episode + replay_demo).
+
+    Returns (success, demo_dict, telemetry): (None, None, telemetry) when skipped (all-no-op
+    demo, or start pose unreachable — telemetry then has skipped_unreachable_start=True).
+    """
+    orig_actions = source_demo["actions"][()]
+    orig_states = source_demo["states"][()]
+
+    env = build_env(env_bddl_for(item), robot, resolution, cameras)
+    # Base scene for the Panda reference; needed for non-Panda init or absolute replay.
+    source_env = (
+        build_source_panda_env(item.bddl_path)
+        if (robot != "Panda" or replay_mode == "absolute")
+        else None
+    )
+    try:
+        obs, init_state, start_error = init_episode(env, source_env, robot, orig_states[0], replay_mode)
+        if skip_unreachable_start > 0 and start_error > skip_unreachable_start:
+            return None, None, {"skipped_unreachable_start": True, "start_error": round(start_error, 5)}
+
+        success, demo, telemetry = replay_demo(
+            env, source_env, robot, replay_mode, orig_actions, init_state, obs, cam_specs,
+            panda_robot_state0=source_demo["robot_states"][0] if robot == "Panda" else None,
+            settle_tail_steps=settle_tail_steps,
+        )
+        telemetry["start_error"] = round(start_error, 5)
+        return success, demo, telemetry
+    finally:
+        env.close()
+        if source_env is not None:
+            source_env.close()
+
+
+def write_demo(grp, idx, demo, item):
+    ep = write_demo_h5(grp, idx, demo)
+    ep.attrs["perturbation_dim"] = item.dim
+    ep.attrs["source_suite"] = item.base_suite
+    ep.attrs["source_task"] = item.base_task
+    ep.attrs["source_demo_index"] = item.demo_index
+    ep.attrs["instance_bddl"] = os.path.basename(item.bddl_path)
+    ep.attrs["params"] = json.dumps(item.params) if item.params is not None else "{}"
+
+
+def main(args):
+    if args.cameras != "default" and args.perturbation_dim in DEFAULT_ONLY_DIMS:
+        raise SystemExit(
+            f"--perturbation_dim {args.perturbation_dim} only affects agentview, so it is generated "
+            f"for --cameras default only. Use lighting/texture for --cameras {args.cameras}."
+        )
+
+    print(
+        f"Regenerating LIBERO-Plus [{args.perturbation_dim}] {args.libero_task_suite} | "
+        f"robot={args.robot} cameras={args.cameras} replay={args.replay_mode}"
+    )
+    os.makedirs(args.libero_target_dir, exist_ok=True)
+    failures_dir = args.libero_target_dir.rstrip("/") + "_failures"
+    os.makedirs(failures_dir, exist_ok=True)
+
+    from libero.libero import get_libero_path
+
+    bddl_root = get_libero_path("bddl_files")
+    cam_specs = CAMERA_SETS[args.cameras]
+    raw_root = Path(args.libero_raw_data_root)
+
+    items = enumerate_work_items(
+        args.perturbation_dim, args.libero_task_suite, bddl_root,
+        include_mix=args.include_mix, cap_per_dim=args.cap_per_dim,
+        demos_per_task=args.max_demos_per_task or 50, seed=args.seed,
+    )
+    print(f"Enumerated {len(items)} work items")
+
+    by_task = defaultdict(list)
+    for it in items:
+        by_task[it.base_task].append(it)
+
+    # Cache source demo counts so work-item demo indices can wrap safely.
+    demo_counts: dict[str, int] = {}
+
+    # Per-item telemetry, rewritten after every item so long runs can be resumed.
+    metainfo_path = args.libero_target_dir.rstrip("/") + "_metainfo.json"
+    metainfo = {}
+    if os.path.exists(metainfo_path):
+        with open(metainfo_path) as f:
+            metainfo = json.load(f)
+
+    num_replays = num_success = num_skipped = 0
+    for base_task, task_items in by_task.items():
+        out_path = os.path.join(args.libero_target_dir, f"{base_task}_demo.hdf5")
+        fail_path = os.path.join(failures_dir, f"{base_task}_demo.hdf5")
+        if os.path.exists(out_path):
+            print(f"Skipping '{base_task}' — output exists")
+            continue
+
+        out_file = h5py.File(out_path, "w"); out_grp = out_file.create_group("data")
+        fail_file = h5py.File(fail_path, "w"); fail_grp = fail_file.create_group("data")
+        succ_idx = fail_idx = 0
+
+        demo_path = raw_root / task_items[0].base_suite / f"{base_task}_demo.hdf5"
+        if not demo_path.exists():
+            print(f"  MISSING source demos for '{base_task}': {demo_path} — skipping task")
+            out_file.close(); fail_file.close()
+            os.remove(out_path); os.remove(fail_path)
+            continue
+
+        with h5py.File(demo_path, "r") as f:
+            n_demos = len(f["data"].keys())
+            demo_counts[base_task] = n_demos
+            for it in tqdm.tqdm(task_items, desc=base_task):
+                src = f["data"][f"demo_{it.demo_index % n_demos}"]
+                item_key = f"{os.path.basename(it.bddl_path)}::demo_{it.demo_index % n_demos}"
+                entry = metainfo.setdefault(base_task, {}).setdefault(item_key, {})
+                try:
+                    success, demo, telemetry = replay_item(
+                        it, args.robot, args.replay_mode, args.resolution, args.cameras, cam_specs, src,
+                        skip_unreachable_start=args.skip_unreachable_start,
+                        settle_tail_steps=args.settle_tail_steps,
+                    )
+                except Exception as e:  # one bad scene must not kill the combo
+                    print(f"  ERROR {base_task}/{os.path.basename(it.bddl_path)} demo_{it.demo_index}: {e}")
+                    entry["error"] = str(e)
+                    with open(metainfo_path, "w") as mf:
+                        json.dump(metainfo, mf, indent=2)
+                    continue
+                entry.update({k: v for k, v in telemetry.items() if k != "num_noops"})
+                if demo is None:
+                    if telemetry.get("skipped_unreachable_start"):
+                        num_skipped += 1
+                        print(f"  skipped demo_{it.demo_index} of {base_task}: start pose unreachable "
+                              f"(residual {telemetry['start_error']:.3f} m)")
+                    entry["success"] = False
+                else:
+                    entry["success"] = bool(success)
+                    if success:
+                        write_demo(out_grp, succ_idx, demo, it); succ_idx += 1; num_success += 1
+                    else:
+                        write_demo(fail_grp, fail_idx, demo, it); fail_idx += 1
+                    num_replays += 1
+                with open(metainfo_path, "w") as mf:
+                    json.dump(metainfo, mf, indent=2)
+                if num_replays and num_replays % 10 == 0:
+                    print(f"  replayed {num_replays}, success {num_success} "
+                          f"({num_success / num_replays * 100:.1f}%), skipped unreachable {num_skipped}")
+
+        for data_file, data_path in [(out_file, out_path), (fail_file, fail_path)]:
+            empty = len(data_file["data"]) == 0
+            data_file.close()
+            if empty:
+                os.remove(data_path)
+
+    print(f"Done. {num_success}/{num_replays} successful, {num_skipped} skipped (unreachable start). "
+          f"Output: {args.libero_target_dir}")
+    print(f"Failures: {failures_dir}")
+    print(f"Metainfo: {metainfo_path}")
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--resolution", type=int, default=256)
+    p.add_argument("--perturbation_dim", required=True, choices=["camera", "lighting", "texture", "noise"])
+    p.add_argument("--robot", default="Panda", choices=list(ROBOT_JOINT_DIMS.keys()))
+    p.add_argument("--replay_mode", default="delta", choices=["delta", "absolute"])
+    p.add_argument("--cameras", default="default", choices=list(CAMERA_SETS.keys()),
+                   help="default: agentview+wrist (all dims); additional: frontview+sideview (light/texture only).")
+    p.add_argument("--libero_task_suite", required=True, choices=ALL_SUITES)
+    p.add_argument("--libero_raw_data_root", required=True,
+                   help="Root with original per-suite Panda demos, e.g. .../libero_datasets")
+    p.add_argument("--libero_target_dir", required=True)
+    p.add_argument("--include-mix", dest="include_mix", action="store_true", default=True)
+    p.add_argument("--no-include-mix", dest="include_mix", action="store_false")
+    p.add_argument("--cap-per-dim", dest="cap_per_dim", type=int, default=None)
+    p.add_argument("--max_demos_per_task", type=int, default=None,
+                   help="camera/noise: demos sampled per base task (default 50).")
+    p.add_argument("--skip_unreachable_start", type=float, default=0.05,
+                   help="Skip items whose start pose the target arm cannot reach (residual EEF "
+                   "distance in meters after drive-to-start). <= 0 disables. Panda never skips.")
+    p.add_argument("--settle_tail_steps", type=int, default=40,
+                   help="absolute mode: extra recorded steps tracking the final goal so a lagging "
+                   "arm can finish; stops early on success. 0 disables.")
+    p.add_argument("--seed", type=int, default=0)
+    main(p.parse_args())

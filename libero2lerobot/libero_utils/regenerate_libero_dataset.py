@@ -28,6 +28,7 @@ Usage:
 import argparse
 import json
 import os
+from typing import Any
 
 import h5py
 import numpy as np
@@ -56,7 +57,7 @@ def get_libero_env(task, robot, resolution=256, cameras="default"):
     camera_names = [cam.render_cam for cam in CAMERA_SETS[cameras]]
     env_args = {"bddl_file_name": task_bddl_file, "robots": [robot], "camera_heights": resolution, "camera_widths": resolution, "camera_names": camera_names}
     env = OffScreenRenderEnv(**env_args)
-    env.seed(0)  # IMPORTANT: seed seems to affect object positions even when using fixed initial state
+    env.seed(0)  # Object placement can still depend on the seed, even with a fixed init state.
     return env, task_description
 
 
@@ -94,18 +95,51 @@ def get_eef_goal_action(env, gripper_action):
     return np.concatenate([controller.goal_pos, goal_ori, [gripper_action]])
 
 
-def drive_to_start_and_splice(env, source_env, orig_state0, n_joints):
+def get_eef_goal(env):
+    """(goal_pos, goal_ori_mat) of env's current controller EEF goal."""
+    controller = env.env.robots[0].controller
+    return np.array(controller.goal_pos), np.array(controller.goal_ori)
+
+
+def compute_delta_action(env, goal_pos, goal_ori_mat, gripper_action):
+    """Delta-equivalent OSC_POSE action that commands `goal` from env's current EEF pose.
+
+    Inverse of robosuite's delta set_goal (pos: goal = ee_pos + action[:3] * scale_pos;
+    ori: goal_ori = axisangle(action[3:6] * scale_ori) @ ee_ori). Values are clipped to the
+    [-1, 1] input range, so a goal further than one delta step away is only approximately
+    representable; the clipped flag reports this.
+    """
+    controller = env.env.robots[0].controller
+    # set_goal() re-reads the EEF pose via update() before interpreting a delta action, so the
+    # inverse must be computed against that same freshly-updated pose to be exact
+    controller.update(force=True)
+    scale = (np.asarray(controller.output_max) - np.asarray(controller.output_min)) / 2.0
+    dpos = (goal_pos - controller.ee_pos) / scale[:3]
+    rel_ori = goal_ori_mat @ controller.ee_ori_mat.T
+    dori = T.quat2axisangle(T.mat2quat(rel_ori)) / scale[3:6]
+    clipped = bool(np.any(np.abs(dpos) > 1.0) or np.any(np.abs(dori) > 1.0))
+    return np.concatenate([np.clip(dpos, -1.0, 1.0), np.clip(dori, -1.0, 1.0), [gripper_action]]), clipped
+
+
+def drive_to_start_and_splice(env, source_env, orig_state0, n_joints, max_steps=60, tol=0.01):
     """Initialize a non-Panda env to match a Panda demo's initial state (Adapt3R's procedure).
 
-    Drives the robot's EEF to the settled Panda's initial EEF goal with absolute OSC actions,
-    then splices a mujoco init state combining the new robot's joint configuration with the
-    demo's gripper + object state. Returns (obs, spliced_init_state).
+    Drives the robot's EEF to the settled Panda's initial EEF goal with absolute OSC actions
+    (until within `tol` meters or `max_steps`), then splices a mujoco init state combining the
+    new robot's joint configuration with the demo's gripper + object state.
+    Returns (obs, spliced_init_state, start_error); a large residual start_error means the arm
+    cannot reach the demo's start pose (empirical reachability signal).
     """
     start_action = get_eef_goal_action(source_env, gripper_action=-1.0)
+    goal_pos = start_action[:3]
     env.reset()
     set_controller_absolute(env, True)
-    for _ in range(20):
+    start_error = np.inf
+    for _ in range(max_steps):
         env.step(start_action.tolist())
+        start_error = float(np.linalg.norm(env.env.robots[0].controller.ee_pos - goal_pos))
+        if start_error < tol:
+            break
     set_controller_absolute(env, False)
 
     # Flattened mujoco state layout: [time(1), robot qpos(n), gripper+object qpos(n_scene),
@@ -123,7 +157,174 @@ def drive_to_start_and_splice(env, source_env, orig_state0, n_joints):
         ]
     )
     obs = env.set_init_state(init_state)
-    return obs, init_state
+    return obs, init_state, start_error
+
+
+def init_episode(env, source_env, robot, orig_state0, replay_mode):
+    """Reset + initialize both envs for one demo replay (shared by both regen scripts).
+
+    Returns (obs, init_state, start_error). start_error is the residual EEF distance to the
+    Panda start goal after drive_to_start (0 for Panda itself) — feed to --skip_unreachable_start.
+    """
+    if source_env is not None:
+        # Settle the Panda source env at the demo's initial state (its controller then
+        # holds the Panda's initial EEF goal)
+        source_env.reset()
+        source_env.set_init_state(orig_state0)
+        for _ in range(10):
+            source_env.step(get_libero_dummy_action("llava"))
+    if robot == "Panda":
+        env.reset()
+        env.set_init_state(orig_state0)
+        init_state = orig_state0
+        start_error = 0.0
+    else:
+        _, init_state, start_error = drive_to_start_and_splice(env, source_env, orig_state0, ROBOT_JOINT_DIMS[robot])
+    obs = None
+    for _ in range(10):
+        obs, reward, done, info = env.step(get_libero_dummy_action("llava"))
+    if replay_mode == "absolute":
+        set_controller_absolute(env, True)
+    return obs, init_state, start_error
+
+
+def replay_demo(env, source_env, robot, replay_mode, orig_actions, init_state, obs, cam_specs,
+                panda_robot_state0=None, settle_tail_steps=40):
+    """Replay one demo's (no-op-filtered) actions on an env prepared by init_episode.
+
+    Returns (success, demo_dict, telemetry); (None, None, telemetry) if every action was a no-op.
+    In absolute mode the recorded `actions` are delta-equivalent OSC actions (standard LIBERO
+    action space, reconstructed per step against the target arm's EEF pose) and the executed
+    absolute EEF goals are kept in `actions_abs`; after the source trajectory ends, the target
+    keeps tracking the final goal for up to `settle_tail_steps` extra steps (still recorded) so
+    a lagging arm can finish, stopping early on success.
+    """
+    states, actions, actions_abs = [], [], []
+    ee_states, gripper_states, joint_states, robot_states = [], [], [], []
+    images = {cam.hdf5_rgb_key: [] for cam in cam_specs}
+    track_errors = []
+    num_clipped = 0
+    num_noops = 0
+    tail_steps_used = 0
+    done = False
+
+    def record(obs, rec_action, exec_action):
+        if not states:
+            # In the first timestep, record the state the environment was initialized with
+            states.append(init_state)
+            robot_states.append(
+                panda_robot_state0
+                if panda_robot_state0 is not None
+                else np.concatenate([obs["robot0_gripper_qpos"], obs["robot0_eef_pos"], obs["robot0_eef_quat"]])
+            )
+        else:
+            states.append(env.sim.get_state().flatten())
+            robot_states.append(
+                np.concatenate([obs["robot0_gripper_qpos"], obs["robot0_eef_pos"], obs["robot0_eef_quat"]])
+            )
+        actions.append(rec_action)
+        if replay_mode == "absolute":
+            actions_abs.append(exec_action)
+        if "robot0_gripper_qpos" in obs:
+            gripper_states.append(obs["robot0_gripper_qpos"])
+        joint_states.append(obs["robot0_joint_pos"])
+        ee_states.append(np.hstack((obs["robot0_eef_pos"], T.quat2axisangle(obs["robot0_eef_quat"]))))
+        for cam in cam_specs:
+            images[cam.hdf5_rgb_key].append(np.ascontiguousarray(obs[cam.obs_image_key][::-1, ::-1]))
+
+    prev_action = None
+    for action in orig_actions:
+        # Skip transitions with no-op actions
+        if is_noop(action, prev_action):
+            num_noops += 1
+            continue
+
+        if replay_mode == "absolute":
+            # Mirror the original demo on the Panda source env and command the target
+            # robot with the Panda controller's absolute EEF goal
+            source_env.step(action.tolist())
+            goal_pos, goal_ori = get_eef_goal(source_env)
+            exec_action = np.concatenate([goal_pos, T.quat2axisangle(T.mat2quat(goal_ori)), [action[-1]]])
+            rec_action, clipped = compute_delta_action(env, goal_pos, goal_ori, action[-1])
+            num_clipped += clipped
+        else:
+            exec_action = action
+            rec_action = action
+
+        record(obs, rec_action, exec_action)
+        obs, reward, done, info = env.step(exec_action.tolist())
+        if replay_mode == "absolute":
+            track_errors.append(float(np.linalg.norm(env.env.robots[0].controller.ee_pos - goal_pos)))
+        prev_action = action
+
+    # Tail catch-up: hold the final goal so an arm that tracks with lag can still finish
+    if replay_mode == "absolute" and actions and not done and settle_tail_steps > 0:
+        goal_pos, goal_ori = get_eef_goal(source_env)
+        assert prev_action is not None
+        gripper = prev_action[-1]
+        exec_action = np.concatenate([goal_pos, T.quat2axisangle(T.mat2quat(goal_ori)), [gripper]])
+        for _ in range(settle_tail_steps):
+            rec_action, clipped = compute_delta_action(env, goal_pos, goal_ori, gripper)
+            num_clipped += clipped
+            record(obs, rec_action, exec_action)
+            obs, reward, done, info = env.step(exec_action.tolist())
+            track_errors.append(float(np.linalg.norm(env.env.robots[0].controller.ee_pos - goal_pos)))
+            tail_steps_used += 1
+            if done:
+                break
+
+    telemetry: dict[str, Any] = {"num_noops": num_noops}
+    if not actions:
+        return None, None, telemetry
+
+    telemetry["n_steps"] = len(actions)
+    if replay_mode == "absolute":
+        errs = np.array(track_errors)
+        telemetry.update(
+            tail_steps_used=tail_steps_used,
+            clipped_frac=round(num_clipped / len(actions), 4),
+            track_err_mean=round(float(errs.mean()), 5),
+            track_err_p95=round(float(np.percentile(errs, 95)), 5),
+            track_err_max=round(float(errs.max()), 5),
+        )
+
+    dones = np.zeros(len(actions), dtype=np.uint8)
+    dones[-1] = 1
+    rewards = np.zeros(len(actions), dtype=np.uint8)
+    if done:
+        rewards[-1] = 1
+
+    demo = {
+        "gripper_states": np.stack(gripper_states, axis=0),
+        "joint_states": np.stack(joint_states, axis=0),
+        "ee_states": np.stack(ee_states, axis=0),
+        "actions": np.array(actions),
+        "states": np.stack(states),
+        "robot_states": np.stack(robot_states, axis=0),
+        "rewards": rewards,
+        "dones": dones,
+        "images": {k: np.stack(v, axis=0) for k, v in images.items()},
+    }
+    if actions_abs:
+        demo["actions_abs"] = np.array(actions_abs)
+    return bool(done), demo, telemetry
+
+
+def write_demo_h5(grp, idx, demo):
+    """Write one replayed demo dict (from replay_demo) as data/demo_<idx> in LIBERO HDF5 layout."""
+    ep = grp.create_group(f"demo_{idx}")
+    obs_grp = ep.create_group("obs")
+    for key in ("gripper_states", "joint_states", "ee_states"):
+        obs_grp.create_dataset(key, data=demo[key])
+    obs_grp.create_dataset("ee_pos", data=demo["ee_states"][:, :3])
+    obs_grp.create_dataset("ee_ori", data=demo["ee_states"][:, 3:])
+    for rgb_key, arr in demo["images"].items():
+        obs_grp.create_dataset(rgb_key, data=arr)
+    for key in ("actions", "states", "robot_states", "rewards", "dones"):
+        ep.create_dataset(key, data=demo[key])
+    if "actions_abs" in demo:
+        ep.create_dataset("actions_abs", data=demo["actions_abs"])
+    return ep
 
 
 def is_noop(action, prev_action=None, threshold=1e-4):
@@ -194,6 +395,7 @@ def main(args):
     num_replays = 0
     num_success = 0
     num_noops = 0
+    num_skipped = 0
 
     for task_id in tqdm.tqdm(range(num_tasks_in_suite)):
         # Get task in suite
@@ -229,127 +431,40 @@ def main(args):
             orig_actions = demo_data["actions"][()]
             orig_states = demo_data["states"][()]
 
-            # Reset environment, set initial state, and wait a few steps for environment to settle
-            if source_env is not None:
-                # Settle the Panda source env at the demo's initial state (its controller then
-                # holds the Panda's initial EEF goal)
-                source_env.reset()
-                source_env.set_init_state(orig_states[0])
-                for _ in range(10):
-                    source_env.step(get_libero_dummy_action("llava"))
-            if args.robot == "Panda":
-                env.reset()
-                env.set_init_state(orig_states[0])
-                init_state = orig_states[0]
+            # Metainfo keyed by task.name (task language is NOT unique across scenes in libero_90)
+            episode_entry = metainfo_json_dict.setdefault(task.name, {}).setdefault(f"demo_{i}", {})
+            episode_entry["task_description"] = task_description
+
+            obs, init_state, start_error = init_episode(env, source_env, args.robot, orig_states[0], args.replay_mode)
+            episode_entry["start_error"] = round(start_error, 5)
+
+            if args.skip_unreachable_start > 0 and start_error > args.skip_unreachable_start:
+                # The arm cannot even reach the demo's start pose — record as skipped, not failed
+                num_skipped += 1
+                episode_entry["success"] = False
+                episode_entry["skipped_unreachable_start"] = True
+                print(f"\tSkipping demo_{i}: start pose unreachable (residual {start_error:.3f} m)")
             else:
-                _, init_state = drive_to_start_and_splice(env, source_env, orig_states[0], ROBOT_JOINT_DIMS[args.robot])
-            for _ in range(10):
-                obs, reward, done, info = env.step(get_libero_dummy_action("llava"))
-            if args.replay_mode == "absolute":
-                set_controller_absolute(env, True)
-
-            # Set up new data lists
-            states = []
-            actions = []
-            ee_states = []
-            gripper_states = []
-            joint_states = []
-            robot_states = []
-            images = {cam.hdf5_rgb_key: [] for cam in cam_specs}
-
-            # Replay original demo actions in environment and record observations
-            for _, action in enumerate(orig_actions):
-                # Skip transitions with no-op actions
-                prev_action = actions[-1] if len(actions) > 0 else None
-                if is_noop(action, prev_action):
-                    print(f"\tSkipping no-op action: {action}")
-                    num_noops += 1
+                success, demo, telemetry = replay_demo(
+                    env, source_env, args.robot, args.replay_mode, orig_actions, init_state, obs, cam_specs,
+                    panda_robot_state0=demo_data["robot_states"][0] if args.robot == "Panda" else None,
+                    settle_tail_steps=args.settle_tail_steps,
+                )
+                num_noops += int(telemetry.get("num_noops", 0))
+                if success is None:
+                    print(f"\tSkipping demo_{i}: all actions were no-ops")
                     continue
 
-                if states == []:
-                    # In the first timestep, record the state the environment was initialized with
-                    # (for Panda this is the original demo's first state, copied over as before)
-                    states.append(init_state)
-                    if args.robot == "Panda":
-                        robot_states.append(demo_data["robot_states"][0])
-                    else:
-                        robot_states.append(
-                            np.concatenate([obs["robot0_gripper_qpos"], obs["robot0_eef_pos"], obs["robot0_eef_quat"]])
-                        )
-                else:
-                    # For all other timesteps, get state from environment and record it
-                    states.append(env.sim.get_state().flatten())
-                    robot_states.append(
-                        np.concatenate([obs["robot0_gripper_qpos"], obs["robot0_eef_pos"], obs["robot0_eef_quat"]])
-                    )
+                # Save the replayed trajectory: successes to the main file, failures to the
+                # parallel failures file (reward stays 0 there)
+                write_demo_h5(grp if success else failures_grp, i, demo)
+                if success:
+                    num_success += 1
+                num_replays += 1
 
-                if args.replay_mode == "absolute":
-                    # Mirror the original demo on the Panda source env and command the target
-                    # robot with the Panda controller's absolute EEF goal
-                    source_env.step(action.tolist())
-                    exec_action = get_eef_goal_action(source_env, gripper_action=action[-1])
-                else:
-                    exec_action = action
-
-                # Record executed action (original delta action, or absolute EEF goal action)
-                actions.append(exec_action)
-
-                # Record data returned by environment
-                if "robot0_gripper_qpos" in obs:
-                    gripper_states.append(obs["robot0_gripper_qpos"])
-                joint_states.append(obs["robot0_joint_pos"])
-                ee_states.append(
-                    np.hstack(
-                        (
-                            obs["robot0_eef_pos"],
-                            T.quat2axisangle(obs["robot0_eef_quat"]),
-                        )
-                    )
-                )
-                for cam in cam_specs:
-                    images[cam.hdf5_rgb_key].append(np.ascontiguousarray(obs[cam.obs_image_key][::-1, ::-1]))
-
-                # Execute action in environment
-                obs, reward, done, info = env.step(exec_action.tolist())
-
-            # At end of episode, save the replayed trajectory: successes to the main file,
-            # failures to the parallel failures file (reward stays 0 there)
-            dones = np.zeros(len(actions)).astype(np.uint8)
-            dones[-1] = 1
-            rewards = np.zeros(len(actions)).astype(np.uint8)
-            if done:
-                rewards[-1] = 1
-            assert len(actions) == len(ee_states)
-
-            ep_data_grp = (grp if done else failures_grp).create_group(f"demo_{i}")
-            obs_grp = ep_data_grp.create_group("obs")
-            obs_grp.create_dataset("gripper_states", data=np.stack(gripper_states, axis=0))
-            obs_grp.create_dataset("joint_states", data=np.stack(joint_states, axis=0))
-            obs_grp.create_dataset("ee_states", data=np.stack(ee_states, axis=0))
-            obs_grp.create_dataset("ee_pos", data=np.stack(ee_states, axis=0)[:, :3])
-            obs_grp.create_dataset("ee_ori", data=np.stack(ee_states, axis=0)[:, 3:])
-            for cam in cam_specs:
-                obs_grp.create_dataset(cam.hdf5_rgb_key, data=np.stack(images[cam.hdf5_rgb_key], axis=0))
-            ep_data_grp.create_dataset("actions", data=actions)
-            ep_data_grp.create_dataset("states", data=np.stack(states))
-            ep_data_grp.create_dataset("robot_states", data=np.stack(robot_states, axis=0))
-            ep_data_grp.create_dataset("rewards", data=rewards)
-            ep_data_grp.create_dataset("dones", data=dones)
-
-            if done:
-                num_success += 1
-
-            num_replays += 1
-
-            # Record success/false and initial environment state in metainfo dict
-            task_key = task_description.replace(" ", "_")
-            episode_key = f"demo_{i}"
-            if task_key not in metainfo_json_dict:
-                metainfo_json_dict[task_key] = {}
-            if episode_key not in metainfo_json_dict[task_key]:
-                metainfo_json_dict[task_key][episode_key] = {}
-            metainfo_json_dict[task_key][episode_key]["success"] = bool(done)
-            metainfo_json_dict[task_key][episode_key]["initial_state"] = init_state.tolist()
+                episode_entry["success"] = bool(success)
+                episode_entry.update({k: v for k, v in telemetry.items() if k != "num_noops"})
+                episode_entry["initial_state"] = init_state.tolist()
 
             # Write metainfo dict to JSON file
             # (We repeatedly overwrite, rather than doing this once at the end, just in case the script crashes midway)
@@ -357,9 +472,11 @@ def main(args):
                 json.dump(metainfo_json_dict, f, indent=2)
 
             # Count total number of successful replays so far
-            print(
-                f"Total # episodes replayed: {num_replays}, Total # successes: {num_success} ({num_success / num_replays * 100:.1f} %)"
-            )
+            if num_replays:
+                print(
+                    f"Total # episodes replayed: {num_replays}, Total # successes: {num_success} "
+                    f"({num_success / num_replays * 100:.1f} %), skipped unreachable: {num_skipped}"
+                )
 
             # Report total number of no-op actions filtered out so far
             print(f"  Total # no-op actions filtered out: {num_noops}")
@@ -412,6 +529,22 @@ if __name__ == "__main__":
         type=int,
         default=None,
         help="Optionally limit the number of demos replayed per task (for quick success-rate estimates).",
+    )
+    parser.add_argument(
+        "--skip_unreachable_start",
+        type=float,
+        default=0.05,
+        help="Skip a demo (recorded as 'skipped', not 'failed') when the target arm's residual EEF "
+        "distance to the Panda start pose after drive-to-start exceeds this many meters — an "
+        "empirical reachability pre-filter. <= 0 disables. Never applies to Panda.",
+    )
+    parser.add_argument(
+        "--settle_tail_steps",
+        type=int,
+        default=40,
+        help="absolute mode only: after the source trajectory ends, keep tracking the final EEF goal "
+        "for up to this many extra (recorded) steps so a lagging arm can finish; stops early on "
+        "success. 0 disables.",
     )
     parser.add_argument(
         "--libero_task_suite",
