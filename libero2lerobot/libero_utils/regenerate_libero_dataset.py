@@ -105,9 +105,14 @@ def compute_delta_action(env, goal_pos, goal_ori_mat, gripper_action):
     """Delta-equivalent OSC_POSE action that commands `goal` from env's current EEF pose.
 
     Inverse of robosuite's delta set_goal (pos: goal = ee_pos + action[:3] * scale_pos;
-    ori: goal_ori = axisangle(action[3:6] * scale_ori) @ ee_ori). Values are clipped to the
-    [-1, 1] input range, so a goal further than one delta step away is only approximately
-    representable; the clipped flag reports this.
+    ori: goal_ori = axisangle(action[3:6] * scale_ori) @ ee_ori). Both dpos and dori are in
+    normalized action units where 1.0 == one full delta step (scale_pos=0.05 m, scale_ori=0.5 rad).
+
+    Returns (action, clipped, step_lag) where step_lag is the largest absolute component across
+    the 6 pose axes: step_lag > 1 means the goal is more than one delta step away and the exact
+    delta cannot be represented in the [-1, 1] range. When that happens we saturate the whole
+    6-vector by dividing by step_lag (direction-preserving) rather than clipping each axis
+    independently, which would bend the commanded motion.
     """
     controller = env.env.robots[0].controller
     # set_goal() re-reads the EEF pose via update() before interpreting a delta action, so the
@@ -117,8 +122,12 @@ def compute_delta_action(env, goal_pos, goal_ori_mat, gripper_action):
     dpos = (goal_pos - controller.ee_pos) / scale[:3]
     rel_ori = goal_ori_mat @ controller.ee_ori_mat.T
     dori = T.quat2axisangle(T.mat2quat(rel_ori)) / scale[3:6]
-    clipped = bool(np.any(np.abs(dpos) > 1.0) or np.any(np.abs(dori) > 1.0))
-    return np.concatenate([np.clip(dpos, -1.0, 1.0), np.clip(dori, -1.0, 1.0), [gripper_action]]), clipped
+    delta = np.concatenate([dpos, dori])
+    step_lag = float(np.abs(delta).max())
+    clipped = step_lag > 1.0
+    if clipped:
+        delta = delta / step_lag
+    return np.concatenate([delta, [gripper_action]]), clipped, step_lag
 
 
 def drive_to_start_and_splice(env, source_env, orig_state0, n_joints, max_steps=60, tol=0.01):
@@ -160,11 +169,15 @@ def drive_to_start_and_splice(env, source_env, orig_state0, n_joints, max_steps=
     return obs, init_state, start_error
 
 
-def init_episode(env, source_env, robot, orig_state0, replay_mode):
+def init_episode(env, source_env, robot, orig_state0, replay_mode, exec_recorded_delta=False):
     """Reset + initialize both envs for one demo replay (shared by both regen scripts).
 
     Returns (obs, init_state, start_error). start_error is the residual EEF distance to the
     Panda start goal after drive_to_start (0 for Panda itself) — feed to --skip_unreachable_start.
+
+    The target controller is left in delta mode except for plain absolute replay
+    (replay_mode="absolute" and not exec_recorded_delta), where it tracks absolute EEF goals.
+    With exec_recorded_delta the recorded delta itself is executed, so delta mode is kept.
     """
     if source_env is not None:
         # Settle the Panda source env at the demo's initial state (its controller then
@@ -183,21 +196,33 @@ def init_episode(env, source_env, robot, orig_state0, replay_mode):
     obs = None
     for _ in range(10):
         obs, reward, done, info = env.step(get_libero_dummy_action("llava"))
-    if replay_mode == "absolute":
+    if replay_mode == "absolute" and not exec_recorded_delta:
         set_controller_absolute(env, True)
     return obs, init_state, start_error
 
 
 def replay_demo(env, source_env, robot, replay_mode, orig_actions, init_state, obs, cam_specs,
-                panda_robot_state0=None, settle_tail_steps=40):
+                panda_robot_state0=None, settle_tail_steps=40, exec_recorded_delta=False,
+                hold_max_per_event=10, hold_max_per_episode=40,
+                hold_enter=1.0, hold_release=0.8, hold_blocked_window=3, hold_blocked_min_improve=0.05):
     """Replay one demo's (no-op-filtered) actions on an env prepared by init_episode.
 
     Returns (success, demo_dict, telemetry); (None, None, telemetry) if every action was a no-op.
-    In absolute mode the recorded `actions` are delta-equivalent OSC actions (standard LIBERO
-    action space, reconstructed per step against the target arm's EEF pose) and the executed
-    absolute EEF goals are kept in `actions_abs`; after the source trajectory ends, the target
-    keeps tracking the final goal for up to `settle_tail_steps` extra steps (still recorded) so
-    a lagging arm can finish, stopping early on success.
+
+    Absolute mode records delta-equivalent OSC actions in `actions` (standard LIBERO action space,
+    reconstructed per step against the target arm's actual EEF pose) and the executed absolute EEF
+    goals in `actions_abs`. Two absolute sub-modes:
+      - default (exec_recorded_delta=False): the env is driven by the absolute goal; the recorded
+        delta is a label only, and a goal further than one delta step away yields a clipped label
+        that was never actually executed.
+      - exec_recorded_delta=True: the env is driven by the recorded delta itself (delta mode),
+        so the label is exactly the executed command. Goal-hold catch-up machanism: when a step's delta
+        would clip (step_lag > hold_enter) the source goal is held and extra catch-up steps are
+        inserted (bounded by hold_max_per_event / hold_max_per_episode) until the arm is within
+        hold_release, stops improving over hold_blocked_window steps (intended contact), or the
+        budget runs out — re-timing the trajectory for slower arms so subsequent labels stop clipping.
+    After the source trajectory ends, the target keeps tracking the final goal for up to
+    settle_tail_steps extra (recorded) steps so a lagging arm can finish, stopping early on success.
     """
     states, actions, actions_abs = [], [], []
     ee_states, gripper_states, joint_states, robot_states = [], [], [], []
@@ -206,7 +231,9 @@ def replay_demo(env, source_env, robot, replay_mode, orig_actions, init_state, o
     num_clipped = 0
     num_noops = 0
     tail_steps_used = 0
+    hold_events = hold_steps_total = hold_exhausted = hold_blocked = 0
     done = False
+    use_recorded_delta = replay_mode == "absolute" and exec_recorded_delta
 
     def record(obs, rec_action, exec_action):
         if not states:
@@ -232,6 +259,22 @@ def replay_demo(env, source_env, robot, replay_mode, orig_actions, init_state, o
         for cam in cam_specs:
             images[cam.hdf5_rgb_key].append(np.ascontiguousarray(obs[cam.obs_image_key][::-1, ::-1]))
 
+    def command_goal(goal_pos, goal_ori, gripper):
+        """Record + execute one step toward an absolute EEF goal; returns (clipped, step_lag).
+
+        `actions` stores the delta-equivalent label and `actions_abs` the absolute goal. The env is
+        stepped with the recorded delta (delta mode) when exec_recorded_delta, else with the goal.
+        """
+        nonlocal obs, done, num_clipped
+        rec_action, clipped, step_lag = compute_delta_action(env, goal_pos, goal_ori, gripper)
+        num_clipped += int(clipped)
+        abs_action = np.concatenate([goal_pos, T.quat2axisangle(T.mat2quat(goal_ori)), [gripper]])
+        record(obs, rec_action, abs_action)
+        step_cmd = rec_action if use_recorded_delta else abs_action
+        obs, _, done, _ = env.step(step_cmd.tolist())
+        track_errors.append(float(np.linalg.norm(env.env.robots[0].controller.ee_pos - goal_pos)))
+        return clipped, step_lag
+
     prev_action = None
     for action in orig_actions:
         # Skip transitions with no-op actions
@@ -240,21 +283,35 @@ def replay_demo(env, source_env, robot, replay_mode, orig_actions, init_state, o
             continue
 
         if replay_mode == "absolute":
-            # Mirror the original demo on the Panda source env and command the target
-            # robot with the Panda controller's absolute EEF goal
+            # Mirror the original demo on the Panda source env; the target tracks its EEF goal.
             source_env.step(action.tolist())
             goal_pos, goal_ori = get_eef_goal(source_env)
-            exec_action = np.concatenate([goal_pos, T.quat2axisangle(T.mat2quat(goal_ori)), [action[-1]]])
-            rec_action, clipped = compute_delta_action(env, goal_pos, goal_ori, action[-1])
-            num_clipped += clipped
-        else:
-            exec_action = action
-            rec_action = action
+            gripper = action[-1]
+            _, step_lag = command_goal(goal_pos, goal_ori, gripper)
 
-        record(obs, rec_action, exec_action)
-        obs, reward, done, info = env.step(exec_action.tolist())
-        if replay_mode == "absolute":
-            track_errors.append(float(np.linalg.norm(env.env.robots[0].controller.ee_pos - goal_pos)))
+            # goal-hold catch-up mechanism: only meaningful when we actually execute the recorded delta.
+            if use_recorded_delta and step_lag > hold_enter and hold_steps_total < hold_max_per_episode:
+                lag_hist = [step_lag]
+                event_steps = 0
+                while (step_lag > hold_release and event_steps < hold_max_per_event
+                       and hold_steps_total < hold_max_per_episode and not done):
+                    # Contact/stall (lag not improving over the window) -> release, let the goal advance.
+                    if len(lag_hist) > hold_blocked_window:
+                        ref = lag_hist[-hold_blocked_window - 1]
+                        if (ref - step_lag) / max(ref, 1e-6) < hold_blocked_min_improve:
+                            hold_blocked += 1
+                            break
+                    _, step_lag = command_goal(goal_pos, goal_ori, gripper)
+                    hold_steps_total += 1
+                    event_steps += 1
+                    lag_hist.append(step_lag)
+                if event_steps > 0:
+                    hold_events += 1
+                if event_steps >= hold_max_per_event or hold_steps_total >= hold_max_per_episode:
+                    hold_exhausted += 1
+        else:
+            record(obs, action, action)
+            obs, _, done, _ = env.step(action.tolist())
         prev_action = action
 
     # Tail catch-up: hold the final goal so an arm that tracks with lag can still finish
@@ -262,13 +319,8 @@ def replay_demo(env, source_env, robot, replay_mode, orig_actions, init_state, o
         goal_pos, goal_ori = get_eef_goal(source_env)
         assert prev_action is not None
         gripper = prev_action[-1]
-        exec_action = np.concatenate([goal_pos, T.quat2axisangle(T.mat2quat(goal_ori)), [gripper]])
         for _ in range(settle_tail_steps):
-            rec_action, clipped = compute_delta_action(env, goal_pos, goal_ori, gripper)
-            num_clipped += clipped
-            record(obs, rec_action, exec_action)
-            obs, reward, done, info = env.step(exec_action.tolist())
-            track_errors.append(float(np.linalg.norm(env.env.robots[0].controller.ee_pos - goal_pos)))
+            command_goal(goal_pos, goal_ori, gripper)
             tail_steps_used += 1
             if done:
                 break
@@ -287,6 +339,14 @@ def replay_demo(env, source_env, robot, replay_mode, orig_actions, init_state, o
             track_err_p95=round(float(np.percentile(errs, 95)), 5),
             track_err_max=round(float(errs.max()), 5),
         )
+        if exec_recorded_delta:
+            telemetry.update(
+                exec_recorded_delta=True,
+                hold_events=hold_events,
+                hold_steps_total=hold_steps_total,
+                hold_exhausted=hold_exhausted,
+                hold_blocked=hold_blocked,
+            )
 
     dones = np.zeros(len(actions), dtype=np.uint8)
     dones[-1] = 1
@@ -435,7 +495,10 @@ def main(args):
             episode_entry = metainfo_json_dict.setdefault(task.name, {}).setdefault(f"demo_{i}", {})
             episode_entry["task_description"] = task_description
 
-            obs, init_state, start_error = init_episode(env, source_env, args.robot, orig_states[0], args.replay_mode)
+            obs, init_state, start_error = init_episode(
+                env, source_env, args.robot, orig_states[0], args.replay_mode,
+                exec_recorded_delta=args.exec_recorded_delta,
+            )
             episode_entry["start_error"] = round(start_error, 5)
 
             if args.skip_unreachable_start > 0 and start_error > args.skip_unreachable_start:
@@ -449,6 +512,7 @@ def main(args):
                     env, source_env, args.robot, args.replay_mode, orig_actions, init_state, obs, cam_specs,
                     panda_robot_state0=demo_data["robot_states"][0] if args.robot == "Panda" else None,
                     settle_tail_steps=args.settle_tail_steps,
+                    exec_recorded_delta=args.exec_recorded_delta,
                 )
                 num_noops += int(telemetry.get("num_noops", 0))
                 if success is None:
@@ -545,6 +609,13 @@ if __name__ == "__main__":
         help="absolute mode only: after the source trajectory ends, keep tracking the final EEF goal "
         "for up to this many extra (recorded) steps so a lagging arm can finish; stops early on "
         "success. 0 disables.",
+    )
+    parser.add_argument(
+        "--exec_recorded_delta",
+        action="store_true",
+        help="absolute mode only: drive the arm with the recorded delta-equivalent action in "
+        "delta mode (so the label == the executed command) instead of the absolute goal, with "
+        "goal-hold catch-up when a delta would clip. Recommended for cross-embodiment training data.",
     )
     parser.add_argument(
         "--libero_task_suite",

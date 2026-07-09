@@ -5,12 +5,13 @@ script iterates a task suite; this one iterates perturbation work items for one 
 dimension, replays the matching base-task Panda demo in the chosen robot/camera env,
 success-filters the result, and writes one `<base>_demo.hdf5` per base task.
 
-Camera handling:
-  - `default` cams (agentview + wrist): supports lighting, texture, camera, and noise.
-    Camera/noise perturbations are applied by the fork from the synthesized task name
-    (`_view_..._initstate_0[_noise_<m>]`).
-  - `additional` cams (frontview + sideview): supports lighting and texture only. Those
-    perturbations are scene-level, so both extra views inherit them.
+Perturbation dims:
+  - lighting / texture / language are backed by bddl files (scene-level or instruction-only); they
+    render into every camera, so any camera set is valid.
+  - camera / noise have no bddl files — the fork applies them at runtime from the synthesized task
+    name (`_view_..._initstate_0[_noise_<m>]`) and both affect agentview only. Valid for camera sets
+    that include agentview (`default`, `all`); other views in `all` stay clean. Refused for
+    `additional` (frontview + sideview only).
 
 Reuses the standard script's proven replay/init helpers (imported, not duplicated). Must run inside
 the `libero_plus` env (the fork replaces vanilla libero; robosuite==1.4.0; needs `custom_robots`).
@@ -27,6 +28,7 @@ import argparse
 import json
 import os
 from collections import defaultdict
+from functools import lru_cache
 from pathlib import Path
 
 import h5py
@@ -35,7 +37,7 @@ from libero.libero.envs import OffScreenRenderEnv
 from libero.libero.envs.env_wrapper import ControlEnv
 
 from config import CAMERA_SETS
-from libero_plus_tasks import ALL_SUITES, enumerate_work_items
+from libero_plus_tasks import ALL_SUITES, DEMOS_PER_VARIANT_DEFAULT, enumerate_work_items
 from regenerate_libero_dataset import (
     ROBOT_JOINT_DIMS,
     init_episode,
@@ -45,8 +47,24 @@ from regenerate_libero_dataset import (
 
 import custom_robots  # noqa: F401  (registers Mounted{robot} embodiments with robosuite)
 
-# Camera/noise only perturb agentview, so they are meaningful only for the default cam set.
-DEFAULT_ONLY_DIMS = ("camera", "noise")
+# Dims that perturb agentview only, so they need a camera set that includes it (default/all, not additional).
+AGENTVIEW_ONLY_DIMS = ("camera", "noise")
+
+# Dims whose perturbation is synthesized in the task name at runtime (no bddl file on disk).
+RUNTIME_DIMS = ("camera", "noise")
+
+
+@lru_cache(maxsize=None)
+def bddl_language(bddl_path: str) -> str:
+    """Task instruction from a bddl's `(:language ...)` line (fork's canonical parser, cached).
+
+    For language variants this is the perturbed instruction; for every other dim it is the base
+    task's instruction. Recorded per episode so the converter can set the LeRobot `task` field
+    from the actual instance rather than the base task's filename.
+    """
+    from libero.libero.envs.bddl_utils import get_problem_info
+
+    return get_problem_info(bddl_path)["language_instruction"]
 
 
 def synth_perturbed_bddl(base_bddl: str, dim: str, params) -> str:
@@ -68,9 +86,9 @@ def synth_perturbed_bddl(base_bddl: str, dim: str, params) -> str:
 
 def env_bddl_for(item) -> str:
     """The bddl_file_name to pass to the env for this work item."""
-    if item.dim in ("lighting", "texture"):
-        return item.bddl_path  # a real perturbed scene file
-    return synth_perturbed_bddl(item.bddl_path, item.dim, item.params)  # virtual camera/noise name
+    if item.dim in RUNTIME_DIMS:
+        return synth_perturbed_bddl(item.bddl_path, item.dim, item.params)  # virtual camera/noise name
+    return item.bddl_path  # a real perturbed scene file (lighting/texture/language)
 
 
 def build_env(bddl_file_name: str, robot: str, resolution: int, cameras: str):
@@ -99,7 +117,7 @@ def build_source_panda_env(base_bddl: str):
 
 
 def replay_item(item, robot, replay_mode, resolution, cameras, cam_specs, source_demo,
-                skip_unreachable_start=0.05, settle_tail_steps=40):
+                skip_unreachable_start=0.05, settle_tail_steps=40, exec_recorded_delta=False):
     """Replay one work item via the shared replay core (init_episode + replay_demo).
 
     Returns (success, demo_dict, telemetry): (None, None, telemetry) when skipped (all-no-op
@@ -116,14 +134,16 @@ def replay_item(item, robot, replay_mode, resolution, cameras, cam_specs, source
         else None
     )
     try:
-        obs, init_state, start_error = init_episode(env, source_env, robot, orig_states[0], replay_mode)
+        obs, init_state, start_error = init_episode(
+            env, source_env, robot, orig_states[0], replay_mode, exec_recorded_delta=exec_recorded_delta
+        )
         if skip_unreachable_start > 0 and start_error > skip_unreachable_start:
             return None, None, {"skipped_unreachable_start": True, "start_error": round(start_error, 5)}
 
         success, demo, telemetry = replay_demo(
             env, source_env, robot, replay_mode, orig_actions, init_state, obs, cam_specs,
             panda_robot_state0=source_demo["robot_states"][0] if robot == "Panda" else None,
-            settle_tail_steps=settle_tail_steps,
+            settle_tail_steps=settle_tail_steps, exec_recorded_delta=exec_recorded_delta,
         )
         telemetry["start_error"] = round(start_error, 5)
         return success, demo, telemetry
@@ -141,13 +161,16 @@ def write_demo(grp, idx, demo, item):
     ep.attrs["source_demo_index"] = item.demo_index
     ep.attrs["instance_bddl"] = os.path.basename(item.bddl_path)
     ep.attrs["params"] = json.dumps(item.params) if item.params is not None else "{}"
+    # Per-episode instruction (perturbed for language, base otherwise); the converter prefers it over the filename.
+    ep.attrs["language_instruction"] = bddl_language(item.bddl_path)
 
 
 def main(args):
-    if args.cameras != "default" and args.perturbation_dim in DEFAULT_ONLY_DIMS:
+    if args.cameras == "additional" and args.perturbation_dim in AGENTVIEW_ONLY_DIMS:
         raise SystemExit(
-            f"--perturbation_dim {args.perturbation_dim} only affects agentview, so it is generated "
-            f"for --cameras default only. Use lighting/texture for --cameras {args.cameras}."
+            f"--perturbation_dim {args.perturbation_dim} only affects agentview, but --cameras "
+            f"additional renders frontview+sideview (no agentview). Use --cameras default or all "
+            f"(agentview perturbed; wrist/frontview/sideview stay clean), or pick lighting/texture/language."
         )
 
     print(
@@ -167,7 +190,8 @@ def main(args):
     items = enumerate_work_items(
         args.perturbation_dim, args.libero_task_suite, bddl_root,
         include_mix=args.include_mix, cap_per_dim=args.cap_per_dim,
-        demos_per_task=args.max_demos_per_task or 50, seed=args.seed,
+        demos_per_task=args.max_demos_per_task or 50,
+        demos_per_variant=args.demos_per_variant, seed=args.seed,
     )
     print(f"Enumerated {len(items)} work items")
 
@@ -216,6 +240,7 @@ def main(args):
                         it, args.robot, args.replay_mode, args.resolution, args.cameras, cam_specs, src,
                         skip_unreachable_start=args.skip_unreachable_start,
                         settle_tail_steps=args.settle_tail_steps,
+                        exec_recorded_delta=args.exec_recorded_delta,
                     )
                 except Exception as e:  # one bad scene must not kill the combo
                     print(f"  ERROR {base_task}/{os.path.basename(it.bddl_path)} demo_{it.demo_index}: {e}")
@@ -258,17 +283,27 @@ def main(args):
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--resolution", type=int, default=256)
-    p.add_argument("--perturbation_dim", required=True, choices=["camera", "lighting", "texture", "noise"])
+    p.add_argument("--perturbation_dim", required=True,
+                   choices=["camera", "lighting", "texture", "noise", "language"])
     p.add_argument("--robot", default="Panda", choices=list(ROBOT_JOINT_DIMS.keys()))
     p.add_argument("--replay_mode", default="delta", choices=["delta", "absolute"])
+    p.add_argument("--exec_recorded_delta", action="store_true",
+                   help="absolute mode (B1+B2): execute the recorded delta in delta mode with goal-hold "
+                   "catch-up so the label == the executed command. Recommended for cross-embodiment.")
     p.add_argument("--cameras", default="default", choices=list(CAMERA_SETS.keys()),
-                   help="default: agentview+wrist (all dims); additional: frontview+sideview (light/texture only).")
+                   help="default: agentview+wrist; all: +frontview+sideview; additional: frontview+sideview "
+                   "(no agentview, so camera/noise are refused for it). camera/noise perturb agentview only.")
     p.add_argument("--libero_task_suite", required=True, choices=ALL_SUITES)
     p.add_argument("--libero_raw_data_root", required=True,
                    help="Root with original per-suite Panda demos, e.g. .../libero_datasets")
     p.add_argument("--libero_target_dir", required=True)
-    p.add_argument("--include-mix", dest="include_mix", action="store_true", default=True)
+    p.add_argument("--include-mix", dest="include_mix", action="store_true", default=False,
+                   help="re-enable the libero_mix duplicate scenes (OFF by default; they are "
+                   "byte-identical to the per-suite bddls and only re-generate identical episodes).")
     p.add_argument("--no-include-mix", dest="include_mix", action="store_false")
+    p.add_argument("--demos_per_variant", type=int, default=DEMOS_PER_VARIANT_DEFAULT,
+                   help="scene dims (texture/lighting/language): distinct demos replayed per perturbed "
+                   "scene. Default 2 -> 1000 items/dim (500 variants x 2). Runtime dims ignore this.")
     p.add_argument("--cap-per-dim", dest="cap_per_dim", type=int, default=None)
     p.add_argument("--max_demos_per_task", type=int, default=None,
                    help="camera/noise: demos sampled per base task (default 50).")

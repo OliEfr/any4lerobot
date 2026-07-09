@@ -1,34 +1,26 @@
 #!/bin/bash
-# LIBERO-Plus regeneration -> LeRobot conversion -> cleanup, one (robot x suite) combo at a time.
-#
-
-# Extended for cross-embodiment generation:
-#   - ROBOTS may list Panda UR5e Kinova3 IIWA Sawyer.
-#   - Non-Panda robots replay in `absolute` mode (self-correcting EEF-goal tracking; rescues
-#     Sawyer, see experiments/analysis) but record delta-equivalent `actions` and `actions_abs`.
-#     Panda keeps proven `delta` replay (its recorded actions are the original demo actions).
-#   - Unreachable-start demos are skipped (not counted as failures); per-item telemetry goes
-#     to <raw>_metainfo.json, which is KEPT after cleanup (it is tiny and feeds the analysis).
-#
-# Combos run sequentially because raw 4-camera HDF5 is uncompressed
-# (~150-250 GB per full libero_10-scale combo).
-#
-# Failure policy: regen failures delete partial raw and continue; convert failures keep
-# artifacts and stop, so the next combo does not fill the disk.
+# LIBERO-Plus regeneration -> LeRobot conversion -> cleanup, one (robot x suite x dim) combo at a time.
+# Combos run sequentially (raw 4-cam HDF5 is uncompressed, ~150-250 GB per full libero_10 combo).
+# Panda uses delta replay + all DIMS; non-Panda robots use absolute replay + CROSS_EMB_DIMS only.
+# Failure policy: regen failures drop partial raw and continue; convert failures stop the run.
+# See LIBERO_PLUS_SETUP.md for the full knob reference and cross-embodiment rationale.
 
 set -u
 
 # ---------------- config ----------------
 ROBOTS=(${ROBOTS:-UR5e Kinova3 IIWA Sawyer})
-SUITES=(${SUITES:-libero_goal libero_10})
-DIM="${DIM:-texture}"                 # texture|lighting (scene-level; ok for --cameras all)
-CAMERAS="${CAMERAS:-all}"             # all = agentview+wrist+frontview+sideview
+SUITES=(${SUITES:-libero_10})
+DIMS=(${DIMS:-${DIM:-texture}})       # one or more of: texture lighting language camera noise
+CROSS_EMB_DIMS="${CROSS_EMB_DIMS:-texture lighting camera noise}"  # dims allowed for non-Panda robots (all but language / add-object)
+CAMERAS="${CAMERAS:-all}"             # all = agentview+wrist+frontview+sideview (camera/noise perturb agentview only)
 CAP_PER_DIM="${CAP_PER_DIM:-}"        # empty = full (~1000 items/suite); set e.g. 500 to halve
+DEMOS_PER_VARIANT="${DEMOS_PER_VARIANT:-}"  # scene dims: distinct demos/variant (empty = runner default 2 -> 1000/dim)
 SKIP_START="${SKIP_START:-0.05}"      # --skip_unreachable_start (m); <=0 disables
 TAIL_STEPS="${TAIL_STEPS:-40}"        # --settle_tail_steps (absolute mode)
+EXEC_RECORDED_DELTA="${EXEC_RECORDED_DELTA:-0}"  # 1 = absolute robots execute recorded delta (B1+B2)
 CONVERT_FAILURES="${CONVERT_FAILURES:-1}"  # also convert the *_failures raw (separate dataset)
 KEEP_RAW="${KEEP_RAW:-0}"             # 1 = do not delete raw HDF5 after successful convert
-NEED_GB="${NEED_GB:-300}"             # free-disk gate before each combo
+NEED_GB="${NEED_GB:-120}"             # free-disk gate before each combo
 CONVERT_WORKERS="${CONVERT_WORKERS:--1}"    # -1 = all CPUs (os.cpu_count()); set 1 if fs issues return
 CONVERT_VCODEC="${CONVERT_VCODEC:-h264}"    # h264 is the most stable in current runs
 RESUME_SKIP_EXISTING="${RESUME_SKIP_EXISTING:-1}"  # skip combo if final output already exists
@@ -47,6 +39,11 @@ CONVERT_ENV=lam-policies
 
 log() { echo "[$(date +%F_%T)] $*"; }
 
+# Abort the whole run on Ctrl-C instead of letting the loop mistake the killed child for a failed
+# combo and march on. Partial raw is left in place; rerun with RESUME_SKIP_EXISTING=1 to continue.
+on_interrupt() { echo; log "interrupted (SIGINT/SIGTERM) — aborting run"; exit 130; }
+trap on_interrupt INT TERM
+
 check_disk() { # args: label
     local free_gb
     free_gb=$(df --output=avail -BG "$BASE" | tail -1 | tr -dc '0-9')
@@ -58,9 +55,7 @@ check_disk() { # args: label
 }
 
 scan_zero_block() { # args: dir label; detect lost-writeback files
-    # A file with apparent size >0 but 0 allocated blocks ("sparse zero") means its data was
-    # silently dropped by the filesystem (e.g. ext4 "bad block bitmap checksum" / EBADMSG on
-    # writeback). Treat it as corrupt even though it "exists".
+    # size>0 but 0 allocated blocks ("sparse zero") = data silently dropped by the fs; treat as corrupt.
     local dir="$1" label="$2" bad
     [ -d "$dir" ] || return 0
     bad=$(find "$dir" -type f -printf '%s %b %p\n' 2>/dev/null | awk '$1>0 && $2==0 {print $3}')
@@ -74,12 +69,15 @@ scan_zero_block() { # args: dir label; detect lost-writeback files
     log "integrity OK $label (no zero-block files in $dir)"
 }
 
-regen() { # args: robot suite mode raw_dir logfile
+regen() { # args: robot suite mode raw_dir logfile ; reads global $DIM
+    local extra=()
+    [ "$3" = "absolute" ] && [ "$EXEC_RECORDED_DELTA" = "1" ] && extra+=(--exec_recorded_delta)
     MUJOCO_GL=egl conda run --no-capture-output -n $REGEN_ENV \
       python "$SRC/libero_utils/regenerate_libero_plus_dataset.py" \
         --perturbation_dim "$DIM" --libero_task_suite "$2" \
-        --robot "$1" --replay_mode "$3" --cameras "$CAMERAS" \
+        --robot "$1" --replay_mode "$3" --cameras "$CAMERAS" "${extra[@]}" \
         ${CAP_PER_DIM:+--cap-per-dim "$CAP_PER_DIM"} \
+        ${DEMOS_PER_VARIANT:+--demos_per_variant "$DEMOS_PER_VARIANT"} \
         --skip_unreachable_start "$SKIP_START" --settle_tail_steps "$TAIL_STEPS" \
         --libero_raw_data_root "$DATA" --libero_target_dir "$4" \
         </dev/null >"$5" 2>&1
@@ -103,6 +101,14 @@ for ROBOT in "${ROBOTS[@]}"; do
     MODE=$([ "$ROBOT" = "Panda" ] && echo delta || echo absolute)
 
     for SUITE in "${SUITES[@]}"; do
+      for DIM in "${DIMS[@]}"; do
+        # Per-robot dim allowlist: non-Panda robots only regenerate CROSS_EMB_DIMS.
+        if [ "$ROBOT" != "Panda" ]; then
+            case " $CROSS_EMB_DIMS " in
+                *" $DIM "*) : ;;
+                *) log "skip $SUITE/$DIM for $ROBOT (cross-embodiment allowlist: $CROSS_EMB_DIMS)"; continue ;;
+            esac
+        fi
         # Panda keeps the historical un-suffixed tag (libero_10_texture_all etc.)
         TAG="${SUITE}_${DIM}_${CAMERAS}"
         [ "$ROBOT" != "Panda" ] && TAG="${TAG}_$(echo "$ROBOT" | tr '[:upper:]' '[:lower:]')"
@@ -155,6 +161,7 @@ for ROBOT in "${ROBOTS[@]}"; do
             rm -rf "$RAW" "${RAW}_failures"   # ${RAW}_metainfo.json is kept on purpose
             log "cleanup OK $TAG (metainfo kept: ${RAW}_metainfo.json)"
         fi
+      done
     done
 done
 log "ALL COMBOS DONE"

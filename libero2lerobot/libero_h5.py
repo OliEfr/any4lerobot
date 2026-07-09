@@ -79,7 +79,8 @@ class SaveLerobotDataset(PipelineStep):
         for episode_index, episode_data in enumerate(raw_dataset):
             with self.track_time("saving episode"):
                 for frame_data in episode_data:
-                    frame_data["task"] = task_instruction
+                    # Prefer per-episode instruct from the HDF5 (from load_local_episodes for lang variants). Else fall back to the filename-derived task
+                    frame_data.setdefault("task", task_instruction)
                     dataset.add_frame(frame_data)
                 dataset.save_episode(parallel_encoding=False)
                 logger.info(f"process done for {dataset.repo_id}, episode {episode_index}, len {len(episode_data)}")
@@ -99,8 +100,7 @@ def create_aggr_dataset(raw_dirs: list[Path], aggregated_dir: Path):
         aggr_repo_id=aggr_repo_id,
         roots=raw_dirs,
         aggr_root=aggregated_dir,
-        # keep one video file per episode here too — aggregate_videos() otherwise re-concats
-        # source videos into ~200 MB files via the same fragile concatenate_video_files().
+        # keep one video file per episode here  — aggregate_videos() otherwise re-concats avoiding fragile concatenate_video_files().
         video_files_size_in_mb=1e-6,
     )
 

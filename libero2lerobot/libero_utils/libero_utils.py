@@ -46,4 +46,13 @@ def load_local_episodes(input_h5: Path, cameras: str = "default"):
             }
             for cam in cam_specs:
                 episode[cam.lerobot_feature_key] = np.array(demo[f"obs/{cam.hdf5_rgb_key}"])
-            yield [{**{k: v[i] for k, v in episode.items()}} for i in range(demo_len)]
+            # Per-episode instruction, written by the plus regenerator (perturbed for the language
+            # dim, base otherwise). Absent on legacy raws -> caller falls back to the filename.
+            lang = demo.attrs.get("language_instruction")
+            if lang is not None and not isinstance(lang, str):
+                lang = lang.decode() if isinstance(lang, bytes) else str(lang)
+            frames = [{k: v[i] for k, v in episode.items()} for i in range(demo_len)]
+            if lang:
+                for frame in frames:
+                    frame["task"] = lang
+            yield frames
