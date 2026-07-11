@@ -40,6 +40,8 @@ from config import CAMERA_SETS
 from libero_plus_tasks import ALL_SUITES, DEMOS_PER_VARIANT_DEFAULT, enumerate_work_items
 from regenerate_libero_dataset import (
     ROBOT_JOINT_DIMS,
+    AddObjectStateMismatch,
+    init_add_object_episode,
     init_episode,
     replay_demo,
     write_demo_h5,
@@ -125,18 +127,31 @@ def replay_item(item, robot, replay_mode, resolution, cameras, cam_specs, source
     """
     orig_actions = source_demo["actions"][()]
     orig_states = source_demo["states"][()]
+    is_add_object = item.dim == "add_object"
 
     env = build_env(env_bddl_for(item), robot, resolution, cameras)
-    # Base scene for the Panda reference; needed for non-Panda init or absolute replay.
-    source_env = (
-        build_source_panda_env(item.bddl_path)
-        if (robot != "Panda" or replay_mode == "absolute")
-        else None
-    )
+    # Base scene for the Panda reference; needed for non-Panda init or absolute replay. For add_object
+    # the reference MUST be the unperturbed base bddl (the _add_N env has +13 state slots that
+    # orig_states[0] can't fill), and it is required for every robot (joint addressing + drive goal).
+    if is_add_object:
+        base_bddl = str(Path(item.bddl_path).parent / f"{item.base_task}.bddl")
+        source_env = build_source_panda_env(base_bddl)
+    elif robot != "Panda" or replay_mode == "absolute":
+        source_env = build_source_panda_env(item.bddl_path)
+    else:
+        source_env = None
     try:
-        obs, init_state, start_error = init_episode(
-            env, source_env, robot, orig_states[0], replay_mode, exec_recorded_delta=exec_recorded_delta
-        )
+        if is_add_object:
+            try:
+                obs, init_state, start_error = init_add_object_episode(
+                    env, source_env, robot, orig_states[0], replay_mode, exec_recorded_delta=exec_recorded_delta
+                )
+            except AddObjectStateMismatch as e:
+                return None, None, {"skipped_add_state_mismatch": True, "reason": str(e)}
+        else:
+            obs, init_state, start_error = init_episode(
+                env, source_env, robot, orig_states[0], replay_mode, exec_recorded_delta=exec_recorded_delta
+            )
         if skip_unreachable_start > 0 and start_error > skip_unreachable_start:
             return None, None, {"skipped_unreachable_start": True, "start_error": round(start_error, 5)}
 
@@ -284,7 +299,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--resolution", type=int, default=256)
     p.add_argument("--perturbation_dim", required=True,
-                   choices=["camera", "lighting", "texture", "noise", "language"])
+                   choices=["camera", "lighting", "texture", "noise", "language", "add_object"])
     p.add_argument("--robot", default="Panda", choices=list(ROBOT_JOINT_DIMS.keys()))
     p.add_argument("--replay_mode", default="delta", choices=["delta", "absolute"])
     p.add_argument("--exec_recorded_delta", action="store_true",

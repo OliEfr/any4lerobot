@@ -201,6 +201,109 @@ def init_episode(env, source_env, robot, orig_state0, replay_mode, exec_recorded
     return obs, init_state, start_error
 
 
+class AddObjectStateMismatch(Exception):
+    """The add-object env is not a joint-superset of the base scene (some base joint is missing).
+
+    Raised by init_add_object_episode so the runner can skip the item (recorded in metainfo)
+    instead of silently mis-transplanting joints in a scene whose structure we don't understand.
+    """
+
+
+def _flat_joint_slice(model, name, kind):
+    """Slice of a named joint's values inside the FLATTENED mujoco state [time(1), qpos, qvel].
+
+    get_joint_q{pos,vel}_addr return offsets into the qpos/qvel arrays (an int for 1-dof joints or a
+    (start, end) tuple for multi-dof free joints); the flat state prepends `time`, so qpos is offset
+    by 1 and qvel by 1 + nq. nq differs between the base and add models, so this must be per-model.
+    """
+    if kind == "qpos":
+        addr, base = model.get_joint_qpos_addr(name), 1
+    else:
+        addr, base = model.get_joint_qvel_addr(name), 1 + model.nq
+    if isinstance(addr, (tuple, list)):
+        return slice(base + int(addr[0]), base + int(addr[1]))
+    return slice(base + int(addr), base + int(addr) + 1)
+
+
+def _robot_owned_joints(env):
+    """Names of the robot's arm + gripper joints (everything that is NOT a scene object)."""
+    robot = env.env.robots[0]
+    names = set(robot.robot_joints)
+    gripper = getattr(robot, "gripper", None)
+    if gripper is not None:
+        names.update(getattr(gripper, "joints", []) or [])
+    return names
+
+
+def init_add_object_episode(env, base_env, robot, orig_state0, replay_mode, exec_recorded_delta=False):
+    """Initialize an add-object (`_add_N`) env from a base-scene demo, for any embodiment.
+
+    The perturbed env adds one or more free-body distractors (each +13 state slots: 7 qpos + 6 qvel),
+    so its flattened mujoco state is longer than the base demo's `orig_state0`. Blind-index
+    `set_init_state` would misalign every object after the first insertion, so we transplant
+    joint-by-joint *by name*:
+
+      - object joints shared with the base scene get the demo's recorded pose/velocity;
+      - the added object(s) keep the perturbed env's own (reset/settled) pose;
+      - robot+gripper joints come from the demo for Panda (same joints) or from a drive-to-start for
+        cross-embodiment robots (the Panda demo's joint values don't apply to a different arm).
+
+    `base_env` is a state-only Panda env on the *unperturbed* base bddl; its joint addressing matches
+    `orig_state0` and, for non-Panda targets, its settled controller supplies the start EEF goal.
+    Returns (obs, init_state, start_error) like init_episode. Raises AddObjectStateMismatch if the
+    add env is not a joint-superset of the base scene.
+    """
+    # Settle the base Panda env at the demo's initial state so its controller holds the start goal
+    # and its model can decode orig_state0 by joint name.
+    base_env.reset()
+    base_env.set_init_state(orig_state0)
+    for _ in range(10):
+        base_env.step(get_libero_dummy_action("llava"))
+
+    if robot == "Panda":
+        env.reset()
+        start_error = 0.0
+    else:
+        # Drive the target arm to the settled Panda EEF goal (same procedure as drive_to_start_and_splice).
+        start_action = get_eef_goal_action(base_env, gripper_action=-1.0)
+        goal_pos = start_action[:3]
+        env.reset()
+        set_controller_absolute(env, True)
+        start_error = np.inf
+        for _ in range(60):
+            env.step(start_action.tolist())
+            start_error = float(np.linalg.norm(env.env.robots[0].controller.ee_pos - goal_pos))
+            if start_error < 0.01:
+                break
+        set_controller_absolute(env, False)
+
+    # Template = the add env's own flattened state (correct add-env layout, added objects placed).
+    template = env.sim.get_state().flatten()
+
+    base_model, add_model = base_env.sim.model, env.sim.model
+    add_joint_names = {add_model.joint_id2name(i) for i in range(add_model.njnt)}
+    skip_names = set() if robot == "Panda" else _robot_owned_joints(base_env)
+    transplant = [base_model.joint_id2name(i) for i in range(base_model.njnt)
+                  if base_model.joint_id2name(i) not in skip_names]
+    missing = [n for n in transplant if n not in add_joint_names]
+    if missing or len(template) < len(orig_state0):
+        raise AddObjectStateMismatch(
+            f"base joints absent from add env: {missing}" if missing
+            else f"add-env state {len(template)} shorter than base {len(orig_state0)}"
+        )
+    for name in transplant:
+        for kind in ("qpos", "qvel"):
+            template[_flat_joint_slice(add_model, name, kind)] = orig_state0[_flat_joint_slice(base_model, name, kind)]
+    template[0] = orig_state0[0]  # simulation time
+
+    obs = env.set_init_state(template)
+    for _ in range(10):
+        obs, reward, done, info = env.step(get_libero_dummy_action("llava"))
+    if replay_mode == "absolute" and not exec_recorded_delta:
+        set_controller_absolute(env, True)
+    return obs, template, start_error
+
+
 def replay_demo(env, source_env, robot, replay_mode, orig_actions, init_state, obs, cam_specs,
                 panda_robot_state0=None, settle_tail_steps=40, exec_recorded_delta=False,
                 hold_max_per_event=10, hold_max_per_episode=40,

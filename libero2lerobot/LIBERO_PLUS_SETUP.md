@@ -185,10 +185,11 @@ Five dimensions are implemented. Each (robot × suite × dim) is a separate gene
 | `texture`  | `_table_N` / `_tb_N` BDDLs | scene (all cameras) | 1000 (500 scenes × 2 demos)   | ✅                |
 | `lighting` | `_light_N` BDDLs           | scene (all cameras) | 1000 (500 scenes × 2 demos)   | ✅                |
 | `language` | `_language_N` BDDLs        | instruction only    | 1000 (500 scenes × 2 demos)   | ❌ Panda-only     |
+| `add_object` | `_add_N` BDDLs           | scene (all cameras) | 600 (300 scenes × 2 demos)    | ✅                |
 | `camera`   | synthesized task name      | agentview viewpoint | 1000 (sampled)                | ✅                |
 | `noise`    | synthesized task name      | agentview image     | 1000 (sampled)                | ✅                |
 
-Scene dims (texture/lighting/language) replay each perturbed scene against `--demos_per_variant`
+Scene dims (texture/lighting/language/add_object) replay each perturbed scene against `--demos_per_variant`
 distinct source demos (default **2** → 1000/dim). Extra demos add trajectory/action diversity under a
 fixed visual condition; scene variety stays bddl-capped at 500/dim. **`libero_mix` is OFF by default**:
 its files are byte-identical to the per-suite bddls, so folding it in only re-generates duplicate
@@ -205,17 +206,25 @@ the LeRobot `task` field (falling back to the filename-derived string for legacy
 budget is filled by sampling from the same set. Perturbs `agentview` only.
 - **noise**: uniform severity 1–50 (motion/gaussian/zoom/fog/glass blur). Perturbs the
 `agentview` image only.
+- **add_object**: one or more free-body distractors are added to the base scene (each grows the
+flattened mujoco state by 13 slots: 7 qpos + 6 qvel; higher `_add_N` indices add more objects). The
+runner (`init_add_object_episode`) transplants the demo's joint values onto the add-env state **by
+joint name** (robosuite `get_joint_qpos_addr`/`get_joint_qvel_addr`): shared objects get the demo
+pose, the added object(s) keep the perturbed env's own placement, and robot/gripper joints come from
+the demo (Panda) or from a drive-to-start (cross-embodiment). Actions stay 7-dim. The `.pruned_init`
+files are intentionally **not** used — they encode a different base-scene arrangement than the
+specific demo being replayed, which would desync the scene from the trajectory. Variants where the
+add env is not a joint-superset of the base scene are skipped and counted in metainfo
+(`skipped_add_state_mismatch`).
 
 **Excluded:** `_levelX_sampleY` (layout) and robot-init (`initstate≠0`) are permanently out of scope.
-**Add-object (**`_add_N`**) is Phase 2** — it grows the simulator state vector and needs a state-splice
-that is not yet implemented.
 
 ### Dim × camera-set validity (enforced by the runner)
 
 
 | Dim                           | `default` (agentview+wrist) | `all` (+frontview+sideview)              | `additional` (frontview+sideview) |
 | ----------------------------- | --------------------------- | ---------------------------------------- | --------------------------------- |
-| texture / lighting / language | ✅                           | ✅                                        | ✅                                 |
+| texture / lighting / language / add_object | ✅              | ✅                                        | ✅                                 |
 | camera / noise                | ✅ agentview perturbed       | ✅ agentview perturbed, other views clean | ❌ refused — no agentview          |
 
 
@@ -233,8 +242,8 @@ by both regen scripts). **Sawyer**: the vendored XML marks head meshes `inertia=
 attribute) which mujoco 2.3.2 rejects; `custom_robots/sawyer_xml.py` generates a version-appropriate
 `robot_legacy.xml` automatically.
 
-Cross-embodiment robots are restricted to `texture lighting camera noise` (the `CROSS_EMB_DIMS`
-allowlist); only `language` is Panda-only (and add-object, Phase 2). The restriction lives solely in
+Cross-embodiment robots are restricted to `texture lighting camera noise add_object` (the
+`CROSS_EMB_DIMS` allowlist); only `language` is Panda-only. The restriction lives solely in
 the wrapper — the runner accepts any robot × dim combination directly.
 
 ### 5.1 Replay strategy
@@ -294,11 +303,11 @@ sequentially (raw HDF5 is large; see §7). All options are environment variables
 cd ~/repos/lam-repos/any4lerobot/libero2lerobot
 
 # Panda, all dims, one suite:
-ROBOTS="Panda" DIMS="texture lighting language camera noise" SUITES="libero_10" \
+ROBOTS="Panda" DIMS="texture lighting language camera noise add_object" SUITES="libero_10" \
   bash regenerate_and_convert_libero_plus.sh
 
 # Cross-embodiment (absolute), allowed dims only, with faithful deltas:
-ROBOTS="UR5e Kinova3 IIWA Sawyer" DIMS="texture lighting camera noise" SUITES="libero_10" \
+ROBOTS="UR5e Kinova3 IIWA Sawyer" DIMS="texture lighting camera noise add_object" SUITES="libero_10" \
   EXEC_RECORDED_DELTA=1 bash regenerate_and_convert_libero_plus.sh
 ```
 
@@ -309,7 +318,7 @@ ROBOTS="UR5e Kinova3 IIWA Sawyer" DIMS="texture lighting camera noise" SUITES="l
 | `SUITES`              | `libero_10`                | Task suites.                                         |
 | `DIMS`                | `texture`                  | Perturbation dims (space-separated).                 |
 | `CAMERAS`             | `all`                      | Camera set (`default`/`additional`/`all`).           |
-| `CROSS_EMB_DIMS`      | `texture lighting camera noise` | Dims allowed for non-Panda robots (all but `language`). |
+| `CROSS_EMB_DIMS`      | `texture lighting camera noise add_object` | Dims allowed for non-Panda robots (all but `language`). |
 | `EXEC_RECORDED_DELTA` | `0`                        | `1` = absolute robots execute recorded delta (§5.2). |
 | `CAP_PER_DIM`         | (empty)                    | Cap items/dim (e.g. `500`); empty = full ~1000.      |
 | `DEMOS_PER_VARIANT`   | (empty → 2)                | Scene dims: distinct demos replayed per scene (2 → 1000/dim). |

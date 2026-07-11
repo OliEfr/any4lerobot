@@ -10,21 +10,21 @@ set -u
 # ---------------- config ----------------
 ROBOTS=(${ROBOTS:-UR5e Kinova3 IIWA Sawyer})
 SUITES=(${SUITES:-libero_10})
-DIMS=(${DIMS:-${DIM:-texture}})       # one or more of: texture lighting language camera noise
-CROSS_EMB_DIMS="${CROSS_EMB_DIMS:-texture lighting camera noise}"  # dims allowed for non-Panda robots (all but language / add-object)
+DIMS=(${DIMS:-${DIM:-texture}})       # one or more of: texture lighting language camera noise add_object
+CROSS_EMB_DIMS="${CROSS_EMB_DIMS:-texture lighting camera noise add_object}"  # dims allowed for non-Panda robots (all but language)
 CAMERAS="${CAMERAS:-all}"             # all = agentview+wrist+frontview+sideview (camera/noise perturb agentview only)
 CAP_PER_DIM="${CAP_PER_DIM:-}"        # empty = full (~1000 items/suite); set e.g. 500 to halve
 DEMOS_PER_VARIANT="${DEMOS_PER_VARIANT:-}"  # scene dims: distinct demos/variant (empty = runner default 2 -> 1000/dim)
 SKIP_START="${SKIP_START:-0.05}"      # --skip_unreachable_start (m); <=0 disables
 TAIL_STEPS="${TAIL_STEPS:-40}"        # --settle_tail_steps (absolute mode)
-EXEC_RECORDED_DELTA="${EXEC_RECORDED_DELTA:-0}"  # 1 = absolute robots execute recorded delta (B1+B2)
+EXEC_RECORDED_DELTA="${EXEC_RECORDED_DELTA:-1}"  # 1 = absolute robots execute recorded delta (B1+B2)
 CONVERT_FAILURES="${CONVERT_FAILURES:-1}"  # also convert the *_failures raw (separate dataset)
 KEEP_RAW="${KEEP_RAW:-0}"             # 1 = do not delete raw HDF5 after successful convert
 NEED_GB="${NEED_GB:-120}"             # free-disk gate before each combo
 CONVERT_WORKERS="${CONVERT_WORKERS:--1}"    # -1 = all CPUs (os.cpu_count()); set 1 if fs issues return
 CONVERT_VCODEC="${CONVERT_VCODEC:-h264}"    # h264 is the most stable in current runs
 RESUME_SKIP_EXISTING="${RESUME_SKIP_EXISTING:-1}"  # skip combo if final output already exists
-CONTINUE_ON_CONVERT_FAIL="${CONTINUE_ON_CONVERT_FAIL:-0}"  # 1 = keep regenerating even if conversion fails
+CONTINUE_ON_CONVERT_FAIL="${CONTINUE_ON_CONVERT_FAIL:-1}"  # 1 = keep regenerating even if conversion fails
 
 BASE=/home/maxchr/repos/lam-repos
 SRC=$BASE/any4lerobot/libero2lerobot

@@ -26,17 +26,19 @@ ALL_SUITES = ["libero_object", "libero_spatial", "libero_goal", "libero_10"]
 
 # Scene/instruction dims backed by bddl files. Each maps to the filename tokens that identify its
 # perturbed variants (`_table_`/`_tb_` are both "Background Texture"; language changes only the
-# instruction; add-object is Phase 2 and intentionally excluded here).
+# instruction; add-object adds one free-body distractor, so the perturbed env has one extra object
+# joint and the runner must transplant the demo state onto it — see init_add_object_episode).
 SCENE_DIM_TOKENS = {
     "lighting": ("light",),
     "texture": ("table", "tb"),
     "language": ("language",),
+    "add_object": ("add",),
 }
 # Inverse: perturbation token -> dim.
 _TOKEN_TO_DIM = {tok: dim for dim, toks in SCENE_DIM_TOKENS.items() for tok in toks}
 
 # Which scene dims could pull libero_mix if it were re-enabled (off by default; see enumerate_work_items).
-DIM_INCLUDES_MIX = {"lighting": True, "texture": True, "language": False}
+DIM_INCLUDES_MIX = {"lighting": True, "texture": True, "language": False, "add_object": False}
 
 # Distinct source demos replayed per scene-dim variant (2 -> 1000/dim: 500 variants x 2 trajectories).
 DEMOS_PER_VARIANT_DEFAULT = 2
@@ -70,8 +72,8 @@ class WorkItem:
 def strip_perturbation_suffix(stem: str) -> tuple[str, str, int] | None:
     """`pick..._light_44` -> ("pick...", "lighting", 44). None if no scene-dim suffix.
 
-    Recognizes only lighting/texture/language tokens (SCENE_DIM_TOKENS), so `_add_`/` copy` and
-    other variants leave the base name intact for _base_task_names to strip via the real dims.
+    Recognizes lighting/texture/language/add_object tokens (SCENE_DIM_TOKENS). Other variants
+    (` copy`, `_levelX_sampleY`, robot-init) don't match and leave the base name intact.
     """
     m = _SUFFIX_RE.search(stem)
     if not m:
@@ -84,8 +86,8 @@ def _base_task_names(bddl_root: Path, suite: str) -> set[str]:
     """Return true base tasks for a suite, derived from its perturbation files.
 
     Every base task has `_light_`/`_table_`/`_tb_` variants, so the set of names obtained by
-    stripping those suffixes is the base-task set. This avoids maintaining an exclusion list for
-    other variants (`_add_`, ` copy`, etc.) that also live in the folder.
+    stripping perturbation suffixes is the base-task set. This avoids maintaining an exclusion list
+    for other variants (` copy`, `_levelX_sampleY`, etc.) that also live in the folder.
     """
     names = set()
     for p in (bddl_root / suite).glob("*.bddl"):
@@ -263,7 +265,7 @@ if __name__ == "__main__":
 
     root = Path(args.bddl_root)
     print(f"base tasks in {args.suite}: {len(_base_task_names(root, args.suite))}")
-    for dim in ("lighting", "texture", "language", "camera", "noise"):
+    for dim in ("lighting", "texture", "language", "add_object", "camera", "noise"):
         items = enumerate_work_items(
             dim, args.suite, root, include_mix=args.include_mix, cap_per_dim=args.cap_per_dim,
             demos_per_variant=args.demos_per_variant,
