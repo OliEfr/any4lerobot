@@ -108,8 +108,9 @@ for ROBOT in "${ROBOTS[@]}"; do
     MODE="$REPLAY_MODE"
 
     for SUITE in "${SUITES[@]}"; do
-        # Panda keeps the historical un-suffixed tag (libero_10_texture_all etc.)
-        TAG="${SUITE}_${DIM}_${CAMERAS}"
+        # Output tag: libero_plus_goal_texture_all[_robot] (matches Hub repo naming).
+        SUITE_TAG="${SUITE/libero_/libero_plus_}"
+        TAG="${SUITE_TAG}_${DIM}_${CAMERAS}"
         [ "$ROBOT" != "Panda" ] && TAG="${TAG}_$(echo "$ROBOT" | tr '[:upper:]' '[:lower:]')"
         [ -n "$TAG_SUFFIX" ] && TAG="${TAG}_${TAG_SUFFIX}"
         RAW=$RAWROOT/$TAG
