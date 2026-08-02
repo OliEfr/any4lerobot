@@ -36,8 +36,16 @@ import tqdm
 from libero.libero.envs import OffScreenRenderEnv
 from libero.libero.envs.env_wrapper import ControlEnv
 
+import lighting_grid
 from config import CAMERA_SETS
-from libero_plus_tasks import ALL_SUITES, DEMOS_PER_VARIANT_DEFAULT, enumerate_work_items
+from libero_plus_tasks import (
+    ALL_SUITES,
+    DEMOS_PER_VARIANT_DEFAULT,
+    LIGHTING_GRID_PER_TASK_DEFAULT,
+    enumerate_work_items,
+    good_demos,
+    metainfo_tag,
+)
 from regenerate_libero_dataset import (
     ROBOT_JOINT_DIMS,
     AddObjectStateMismatch,
@@ -168,6 +176,12 @@ def replay_item(item, robot, replay_mode, resolution, cameras, cam_specs, source
             source_env.close()
 
 
+def lighting_params_of(item):
+    """Decode a grid-mode work item's light settings, for provenance."""
+    family = lighting_grid.family_of(item.bddl_path)
+    return lighting_grid.index_to_params(family, item.params)
+
+
 def write_demo(grp, idx, demo, item):
     ep = write_demo_h5(grp, idx, demo)
     ep.attrs["perturbation_dim"] = item.dim
@@ -176,6 +190,8 @@ def write_demo(grp, idx, demo, item):
     ep.attrs["source_demo_index"] = item.demo_index
     ep.attrs["instance_bddl"] = os.path.basename(item.bddl_path)
     ep.attrs["params"] = json.dumps(item.params) if item.params is not None else "{}"
+    if item.dim == "lighting" and isinstance(item.params, int):
+        ep.attrs["light_params"] = json.dumps(lighting_params_of(item)._asdict())
     # Per-episode instruction (perturbed for language, base otherwise); the converter prefers it over the filename.
     ep.attrs["language_instruction"] = bddl_language(item.bddl_path)
 
@@ -202,13 +218,43 @@ def main(args):
     cam_specs = CAMERA_SETS[args.cameras]
     raw_root = Path(args.libero_raw_data_root)
 
+    good = None
+    synth_dir = None
+    if args.perturbation_dim == "lighting" and args.lighting_variants == "grid":
+        synth_dir = args.libero_target_dir.rstrip("/") + "_bddl"
+        if args.lighting_stream_split:
+            source = args.good_demos_from or os.path.join(
+                os.path.dirname(args.libero_target_dir.rstrip("/")),
+                metainfo_tag(args.libero_task_suite, args.robot, args.cameras) + "_metainfo.json",
+            )
+            if os.path.exists(source):
+                good = good_demos(source)
+                print(f"Stream split from {source}: "
+                      f"{sum(len(v) for v in good.values())} replayable demos over {len(good)} tasks")
+            else:
+                print(f"--lighting_stream_split needs a prior run's metainfo and none is at {source}"
+                      " — spreading each task's lightings over all demos instead")
+
     items = enumerate_work_items(
         args.perturbation_dim, args.libero_task_suite, bddl_root,
         include_mix=args.include_mix, cap_per_dim=args.cap_per_dim,
         demos_per_task=args.max_demos_per_task or 50,
         demos_per_variant=args.demos_per_variant, seed=args.seed,
+        lighting_variants=args.lighting_variants,
+        lighting_variants_per_task=args.lighting_variants_per_task,
+        lighting_synth_dir=synth_dir, lighting_good_demos=good,
+        lighting_stream_split=args.lighting_stream_split,
     )
     print(f"Enumerated {len(items)} work items")
+    if synth_dir is not None and args.cap_per_dim is None:
+        # --cap-per-dim subsamples the item list, which is no longer a balanced assignment.
+        per_task = defaultdict(list)
+        for it in items:
+            per_task[it.base_task].append(it.params)
+        report = None
+        for indices in per_task.values():
+            report = lighting_grid.assert_coverage(indices)
+        print(f"Lighting grid coverage asserted for {len(per_task)} tasks: {report}")
 
     by_task = defaultdict(list)
     for it in items:
@@ -264,6 +310,8 @@ def main(args):
                         json.dump(metainfo, mf, indent=2)
                     continue
                 entry.update({k: v for k, v in telemetry.items() if k != "num_noops"})
+                if it.dim == "lighting" and isinstance(it.params, int):
+                    entry["light"] = lighting_params_of(it)._asdict()
                 if demo is None:
                     if telemetry.get("skipped_unreachable_start"):
                         num_skipped += 1
@@ -328,5 +376,18 @@ if __name__ == "__main__":
     p.add_argument("--settle_tail_steps", type=int, default=40,
                    help="absolute mode: extra recorded steps tracking the final goal so a lagging "
                    "arm can finish; stops early on success. 0 disables.")
+    p.add_argument("--lighting_variants", default="upstream", choices=["upstream", "grid"],
+                   help="upstream: replay the fork's own _light_N bddls, each task's ~50 variants a "
+                   "contiguous grid block (one brightness band per task, never red/green). "
+                   "grid: address the lighting grid directly with a balanced stratified assignment.")
+    p.add_argument("--lighting_variants_per_task", type=int, default=LIGHTING_GRID_PER_TASK_DEFAULT,
+                   help="grid mode: episodes per task; must be a multiple of 50 cells.")
+    p.add_argument("--lighting_stream_split", action="store_true",
+                   help="grid mode: give the success and _failures datasets each their own balanced "
+                   "grid coverage, in whole blocks. Only worth it at >=200 variants/task; at 100 the "
+                   "two blocks force a ~50/50 split instead of the demos' own replay rate.")
+    p.add_argument("--good_demos_from", default=None,
+                   help="grid mode: metainfo JSON naming the demos that replay successfully, so "
+                   "every render lands on one. Defaults to this suite/robot's previous run.")
     p.add_argument("--seed", type=int, default=0)
     main(p.parse_args())

@@ -16,10 +16,13 @@ This module is pure file/string logic (no robosuite) so it can be unit-tested of
 on-disk ``bddl_files`` tree.
 """
 
+import json
 import random
 import re
 from dataclasses import dataclass
 from pathlib import Path
+
+import lighting_grid
 
 # Base task suites we regenerate (libero_90 dropped, matching LIBERO-Plus).
 ALL_SUITES = ["libero_object", "libero_spatial", "libero_goal", "libero_10"]
@@ -43,6 +46,10 @@ DIM_INCLUDES_MIX = {"lighting": True, "texture": True, "language": False, "add_o
 # Distinct source demos replayed per scene-dim variant (2 -> 1000/dim: 500 variants x 2 trajectories).
 DEMOS_PER_VARIANT_DEFAULT = 2
 _NOMINAL_DEMOS = 50  # demos/base task in standard LIBERO; only spreads the demo picks apart.
+
+# Episodes per task under `lighting_variants="grid"`. 50 cells (7 lit diffuse levels x 7 downward
+# directions, plus one lamps-off cell) x 2 reps. see lighting_grid.stratified_indices
+LIGHTING_GRID_PER_TASK_DEFAULT = 100
 
 # camera/noise viewpoints / severities sampled per (base task, demo); fixed, independent of the mix flag.
 RUNTIME_SAMPLES_PER_DEMO = 2
@@ -207,6 +214,102 @@ def _enumerate_runtime_dim(
     return items
 
 
+def metainfo_tag(suite: str, robot: str, cameras: str = "all", dim: str = "lighting") -> str:
+    """The regen output tag, mirroring regenerate_and_convert_libero_plus.sh's TAG."""
+    tag = f"{suite.replace('libero_', 'libero_plus_')}_{dim}_{cameras}"
+    return tag if robot == "Panda" else f"{tag}_{robot.lower()}"
+
+
+def good_demos(metainfo_path) -> dict[str, list[int]]:
+    """Per-task demo indices that replayed successfully, from a previous run's metainfo.
+
+    Replay success is a pure function of (task, demo, robot): verified across all 20 lighting runs,
+    10,000 of 10,000 (task, demo) pairs replayed under two different light variants agreed on the
+    outcome. That makes a past run a valid oracle for which demos will land in the success dataset
+    and which in `_failures` — used only by `--lighting_stream_split`, to give both streams their
+    own balanced grid coverage. Nothing here filters demos; every demo is still replayed.
+    """
+    with open(metainfo_path) as f:
+        metainfo = json.load(f)
+    out = {}
+    for task, episodes in metainfo.items():
+        demos = {int(key.split("::demo_")[1]) for key, e in episodes.items() if e.get("success")}
+        if demos:
+            out[task] = sorted(demos)
+    return out
+
+
+def _enumerate_lighting_grid(
+    suite: str, bddl_root: Path, valid_bases: set[str], n_per_task: int, synth_dir,
+    seed: int, good: dict[str, list[int]] | None, demos_per_task: int,
+    dir_indices=None, collapse_dark: bool = True, stream_split: bool = False,
+) -> list[WorkItem]:
+    """lighting, addressed by grid index instead of by upstream's bddl blocks.
+
+    Upstream points each task at ~50 *consecutive* grid indices. Diffuse is the slowest axis, so a
+    block that size lands a whole task in one brightness band, and never on red or green at all.
+    Here each task gets a balanced stratified assignment instead, and consecutive tasks get
+    consecutive rotation blocks so the union tiles the grid evenly.
+    """
+    items = []
+    for cell, base in enumerate(sorted(valid_bases)):
+        base_bddl = bddl_root / suite / f"{base}.bddl"
+        if not base_bddl.exists():
+            continue
+        family = lighting_grid.family_of(base_bddl)
+        indices = lighting_grid.stratified_indices(
+            n_per_task, seed=seed, block=cell % 8, dir_indices=dir_indices,
+            collapse_dark=collapse_dark,
+        )
+        rng = random.Random((seed, suite, base).__hash__() & 0xFFFFFFFF)
+        block_size = lighting_grid.n_cells(dir_indices, collapse_dark)
+        pools = (_demo_pools(indices, good, base, demos_per_task, block_size) if stream_split
+                 else [(list(range(demos_per_task)), indices)])
+        for pool, chunk in pools:
+            # Shuffle the lighting -> demo pairing. A modular pairing would tie each lighting to
+            # the same trajectory in every suite and robot.
+            order = list(range(len(chunk)))
+            rng.shuffle(order)
+            for slot, index in enumerate(chunk):
+                items.append(
+                    WorkItem(
+                        dim="lighting", base_suite=suite, base_task=base,
+                        demo_index=pool[order[slot] % len(pool)],
+                        bddl_path=str(lighting_grid.synth_bddl(base_bddl, index, synth_dir, family)),
+                        params=index,
+                    )
+                )
+    return items
+
+
+def _demo_pools(indices, good, base, demos_per_task, block_size):
+    """Split a task's lighting assignment between the demos that replay and the ones that don't.
+
+    Replay success is a property of (task, demo, robot), so a prior run tells us which demos land in
+    the success dataset and which land in `_failures`. Both are trained on, so neither pool is ever
+    dropped — the split only decides *which* lighting goes where, in whole balanced blocks, so each
+    output dataset gets grid coverage by construction instead of whatever survives the filter.
+
+    Off by default: block granularity is len(indices)/block_size, so at the default 100/task there
+    are only two blocks and the success/failure ratio gets forced to ~50/50 rather than following
+    the demos' own replay rate. Worth enabling at 200+/task, where quarters track it closely.
+    """
+    all_demos = list(range(demos_per_task))
+    if not good or base not in good:
+        return [(all_demos, indices)]
+    keep = good[base]
+    drop = [d for d in all_demos if d not in set(keep)]
+    # Whole blocks only: stratified_indices is rep-major, so each run of block_size is one
+    # balanced pass over the (diffuse, dir) cells and both streams stay balanced by construction.
+    blocks = [indices[i:i + block_size] for i in range(0, len(indices), block_size)]
+    if not keep or not drop or len(blocks) < 2:
+        # One block cannot be split without unbalancing it; keep the assignment whole.
+        return [(keep or drop or all_demos, indices)]
+    n_keep = min(len(blocks) - 1, max(1, round(len(blocks) * len(keep) / demos_per_task)))
+    return [(keep, [i for b in blocks[:n_keep] for i in b]),
+            (drop, [i for b in blocks[n_keep:] for i in b])]
+
+
 def enumerate_work_items(
     dim: str,
     suite: str,
@@ -217,6 +320,11 @@ def enumerate_work_items(
     demos_per_task: int = 50,
     demos_per_variant: int = DEMOS_PER_VARIANT_DEFAULT,
     seed: int = 0,
+    lighting_variants: str = "upstream",
+    lighting_variants_per_task: int = LIGHTING_GRID_PER_TASK_DEFAULT,
+    lighting_synth_dir=None,
+    lighting_good_demos: dict[str, list[int]] | None = None,
+    lighting_stream_split: bool = False,
 ) -> list[WorkItem]:
     """Enumerate work items for one (dim, suite).
 
@@ -231,7 +339,14 @@ def enumerate_work_items(
     valid_bases = _base_task_names(bddl_root, suite)
     rng = random.Random((seed, dim, suite).__hash__())
 
-    if dim in SCENE_DIM_TOKENS:
+    if dim == "lighting" and lighting_variants == "grid":
+        if lighting_synth_dir is None:
+            raise ValueError("lighting_variants='grid' needs lighting_synth_dir")
+        items = _enumerate_lighting_grid(
+            suite, bddl_root, valid_bases, lighting_variants_per_task, lighting_synth_dir,
+            seed, lighting_good_demos, demos_per_task, stream_split=lighting_stream_split,
+        )
+    elif dim in SCENE_DIM_TOKENS:
         effective_mix = include_mix and DIM_INCLUDES_MIX[dim]
         items = _enumerate_scene_dim(
             dim, suite, bddl_root, valid_bases, effective_mix, demos_per_variant

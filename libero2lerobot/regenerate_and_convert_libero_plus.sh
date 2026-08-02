@@ -15,6 +15,9 @@ CROSS_EMB_DIMS="${CROSS_EMB_DIMS:-texture lighting camera noise add_object}"  # 
 CAMERAS="${CAMERAS:-all}"             # all = agentview+wrist+frontview+sideview (camera/noise perturb agentview only)
 CAP_PER_DIM="${CAP_PER_DIM:-}"        # empty = full (~1000 items/suite); set e.g. 500 to halve
 DEMOS_PER_VARIANT="${DEMOS_PER_VARIANT:-}"  # scene dims: distinct demos/variant (empty = runner default 2 -> 1000/dim)
+LIGHTING_VARIANTS="${LIGHTING_VARIANTS:-upstream}"    # upstream = fork's _light_N bddls; grid = balanced grid coverage
+LIGHTING_PER_TASK="${LIGHTING_PER_TASK:-}"            # grid mode: episodes/task (empty = runner default 100)
+LIGHTING_STREAM_SPLIT="${LIGHTING_STREAM_SPLIT:-0}"   # 1 = balance success and _failures streams separately (>=200/task)
 SKIP_START="${SKIP_START:-0.05}"      # --skip_unreachable_start (m); <=0 disables
 TAIL_STEPS="${TAIL_STEPS:-40}"        # --settle_tail_steps (absolute mode)
 EXEC_RECORDED_DELTA="${EXEC_RECORDED_DELTA:-1}"  # 1 = absolute robots execute recorded delta (B1+B2)
@@ -78,6 +81,9 @@ regen() { # args: robot suite mode raw_dir logfile ; reads global $DIM
         --robot "$1" --replay_mode "$3" --cameras "$CAMERAS" "${extra[@]}" \
         ${CAP_PER_DIM:+--cap-per-dim "$CAP_PER_DIM"} \
         ${DEMOS_PER_VARIANT:+--demos_per_variant "$DEMOS_PER_VARIANT"} \
+        --lighting_variants "$LIGHTING_VARIANTS" \
+        ${LIGHTING_PER_TASK:+--lighting_variants_per_task "$LIGHTING_PER_TASK"} \
+        $([ "$LIGHTING_STREAM_SPLIT" = "1" ] && echo --lighting_stream_split) \
         --skip_unreachable_start "$SKIP_START" --settle_tail_steps "$TAIL_STEPS" \
         --libero_raw_data_root "$DATA" --libero_target_dir "$4" \
         </dev/null >"$5" 2>&1
@@ -112,6 +118,9 @@ for ROBOT in "${ROBOTS[@]}"; do
         # Output tag: libero_plus_goal_texture_all[_robot] (matches Hub repo naming).
         SUITE_TAG="${SUITE/libero_/libero_plus_}"
         TAG="${SUITE_TAG}_${DIM}_${CAMERAS}"
+        # Grid-mode lighting is a different variant set, so it must not overwrite the upstream repos.
+        [ "$DIM" = "lighting" ] && [ "$LIGHTING_VARIANTS" != "upstream" ] \
+            && TAG="${SUITE_TAG}_${DIM}grid_${CAMERAS}"
         [ "$ROBOT" != "Panda" ] && TAG="${TAG}_$(echo "$ROBOT" | tr '[:upper:]' '[:lower:]')"
         RAW=$RAWROOT/$TAG
         DONE_MAIN=$OUT/${TAG}_lerobot

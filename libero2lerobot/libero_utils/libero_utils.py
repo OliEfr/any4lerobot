@@ -7,6 +7,30 @@ from h5py import File
 from libero_utils.config import CAMERA_SETS
 
 
+# Provenance attrs stamped per demo by the regenerators' write_demo(), used to identify the
+# original demo and the perturbation instance that produced it.
+_PROVENANCE_ATTRS = ("instance_bddl", "source_task", "source_demo_index", "params", "light_params")
+
+
+def load_demo_provenance(input_h5: Path) -> list[dict]:
+    """Per-demo regeneration provenance, in load_local_episodes' order and with its skip rule.
+
+    The raw HDF5 is deleted after conversion, so without this the published dataset carries no
+    record of which perturbation instance produced which episode.
+    """
+    out = []
+    with File(input_h5, "r") as f:
+        for name in f["data"]:
+            try:
+                demo = f["data"][name]
+                len(demo["obs/ee_states"])
+            except (KeyError, OSError, TypeError):
+                continue
+            out.append({k: demo.attrs[k].item() if hasattr(demo.attrs[k], "item") else demo.attrs[k]
+                        for k in _PROVENANCE_ATTRS if k in demo.attrs})
+    return out
+
+
 def load_local_episodes(input_h5: Path, cameras: str = "default"):
     cam_specs = CAMERA_SETS[cameras]
     with File(input_h5, "r") as f:

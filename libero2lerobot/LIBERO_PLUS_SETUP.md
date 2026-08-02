@@ -197,6 +197,30 @@ episodes. Pass `--include-mix` to the runner only to intentionally re-add those 
 never enables it). Tune volume with `--demos_per_variant` / `DEMOS_PER_VARIANT` (scene dims) and
 `--cap-per-dim` / `CAP_PER_DIM` (all dims).
 
+#### 4d. Lighting: `upstream` vs `grid` variants
+
+The fork's lighting perturbation is not sampled at runtime. `light.sh` sweeps 8 diffuse × 16 dir ×
+4 specular × 2 castshadow into 1024 static scene XMLs per scene family, and a bddl's
+`(define (problem ...))` header picks one. Upstream's own bddls point each task at ~50 *consecutive*
+indices; because diffuse is the slowest axis (stride 128), a whole task lands in a single brightness
+band. Across all four suites the shipped bddls reference 522 of 1024 points and **never a red or
+green light**, which is why `_lighting_` datasets look like one dim setting repeated.
+
+`LIGHTING_VARIANTS=grid` addresses the grid directly instead. Per task it builds a balanced
+stratified assignment — every (diffuse, dir) cell covered equally, specular/castshadow drawn from a
+seeded RNG so they are not a function of the other axes — and gives consecutive tasks consecutive
+rotation blocks, so the union over tasks tiles the grid evenly rather than clumping. Item count,
+demos replayed and success/failure totals are unchanged from `upstream`; only the lighting each
+episode carries differs. Output lands under `..._lightinggrid_...` so it never overwrites the
+upstream repos.
+
+Defaults come from `experiments/analysis/lighting_render_sweep.py`, which renders one scene per
+family across each axis: only 7 of the 16 directions aim the spotlight cone at the table (the other
+9 render identically to lamps-off), specular moves mean luma by ~0.1, and at diffuse=0 direction is
+a no-op. So the default 100/task is 50 cells (7 lit diffuse levels × 7 downward directions, plus one
+lamps-off cell) × 2 reps. Verify a converted dataset with
+`experiments/analysis/lighting_coverage.py --mode measured`.
+
 
 - **language**: physics identical to the base scene; only `(:language …)` changes. Each episode
 stores its own instruction in the HDF5 attr `language_instruction`, which the converter uses for
@@ -322,6 +346,9 @@ ROBOTS="UR5e Kinova3 IIWA Sawyer" DIMS="texture lighting camera noise add_object
 | `EXEC_RECORDED_DELTA` | `0`                        | `1` = absolute robots execute recorded delta (§5.2). |
 | `CAP_PER_DIM`         | (empty)                    | Cap items/dim (e.g. `500`); empty = full ~1000.      |
 | `DEMOS_PER_VARIANT`   | (empty → 2)                | Scene dims: distinct demos replayed per scene (2 → 1000/dim). |
+| `LIGHTING_VARIANTS`   | `upstream`                 | `grid` = address the lighting grid directly (§4d).   |
+| `LIGHTING_PER_TASK`   | (empty → 100)              | Grid mode: episodes/task; multiple of the 50 cells.  |
+| `LIGHTING_STREAM_SPLIT` | `0`                      | `1` = balance success and `_failures` separately (≥200/task). |
 | `SKIP_START`          | `0.05`                     | `--skip_unreachable_start` (m).                      |
 | `TAIL_STEPS`          | `40`                       | `--settle_tail_steps`.                               |
 | `CONVERT_FAILURES`    | `1`                        | Also convert the `_failures` raw.                    |

@@ -1,5 +1,6 @@
 import argparse
 import inspect
+import json
 import os
 import re
 import shutil
@@ -11,7 +12,7 @@ from datatrove.pipeline.base import PipelineStep
 from lerobot.datasets.aggregate import aggregate_datasets
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from libero_utils.config import CAMERA_SETS, ROBOT_JOINT_DIMS, get_libero_features
-from libero_utils.libero_utils import load_local_episodes
+from libero_utils.libero_utils import load_demo_provenance, load_local_episodes
 from ray.runtime_env import RuntimeEnv
 
 
@@ -86,6 +87,23 @@ class SaveLerobotDataset(PipelineStep):
                 logger.info(f"process done for {dataset.repo_id}, episode {episode_index}, len {len(episode_data)}")
 
         dataset.finalize()
+        (output_path / "regen_provenance.json").write_text(
+            json.dumps(load_demo_provenance(input_h5), indent=2)
+        )
+
+
+def merge_provenance(raw_dirs: list[Path], aggregated_dir: Path) -> None:
+    """Concatenate the per-task provenance in aggregation order, keyed by global episode index."""
+    merged, episode_index = {}, 0
+    for raw_dir in raw_dirs:
+        sidecar = raw_dir / "regen_provenance.json"
+        if not sidecar.exists():
+            continue
+        for entry in json.loads(sidecar.read_text()):
+            merged[str(episode_index)] = entry
+            episode_index += 1
+    if merged:
+        (aggregated_dir / "meta" / "regen_provenance.json").write_text(json.dumps(merged, indent=2))
 
 
 def create_aggr_dataset(raw_dirs: list[Path], aggregated_dir: Path):
@@ -185,6 +203,7 @@ def main(
         pipeline=[SaveLerobotDataset(tasks, robot_type, cameras, vcodec)], **executor_config, logging_dir=resume_dir
     ).run()
     create_aggr_dataset([task[1] for task in tasks], aggregate_output_path)
+    merge_provenance([task[1] for task in tasks], aggregate_output_path)
     delete_temp_data([task[1] for task in tasks])
 
     for task in tasks:
